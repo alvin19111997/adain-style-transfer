@@ -48,7 +48,7 @@ packages = ["src/adain"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra --strict-markers --strict-config"
+addopts = "-ra --strict-markers --strict-config -m \"not slow\""
 markers = [
     "slow: long-running tests excluded from the default CI run",
     "gpu: tests that require a CUDA device",
