@@ -58,6 +58,8 @@ class ModelConfig(_Section):
     content_layer: EncoderLayer = "relu4_1"
     bottleneck_channels: int = Field(default=512, gt=0)
     eps: float = Field(default=1e-5, gt=0.0)
+    pretrained_encoder: bool = True
+    reflection_padding: bool = True
 
     @model_validator(mode="after")
     def _content_layer_is_deepest(self) -> Self:

@@ -12,7 +12,7 @@ Portfolio: 1) `adain-style-transfer/` (this repo), 2) `ai-job-assistant/` (hybri
 
 ## Project 1 steps
 - [x] Step 1: Repo setup (pyproject/uv, `src/adain/`, `config.py`, `schemas.py`, `runtime.py`, smoke tests): 19 tests pass, ruff + mypy --strict clean
-- [ ] Step 2: `vgg_encoder.py` (relu1_1–relu4_1), `adain.py`, mirrored `decoder.py`, shape and statistics tests
+- [x] Step 2: `vgg_encoder.py`, `adain.py`, `decoder.py`, `network.py` (StyleTransferNet): 60 tests pass, ruff + mypy --strict clean
 - [ ] Step 3: `losses.py` (content + multi-layer style), `dataset.py`, gradient-flow tests
 - [ ] Step 4: `train.py` (AMP, checkpointing, logging) + alpha / style_weight ablation
 - [ ] Step 5: `export_onnx.py`, `benchmark.py` (PyTorch FP32 vs ONNX Runtime latency and memory)

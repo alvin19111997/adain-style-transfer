@@ -26,6 +26,10 @@ src/adain/
   config.py     typed settings
   schemas.py    API / result contracts
   runtime.py    device resolution and seeding
+  vgg_encoder.py  frozen VGG-19 (relu1_1..relu4_1)
+  adain.py      AdaIN layer and statistics
+  decoder.py    mirrored decoder
+  network.py    StyleTransferNet
 tests/          pytest suite
 data/           content (MS-COCO) and style (WikiArt) images, not versioned
 checkpoints/    training checkpoints, not versioned
@@ -35,7 +39,7 @@ artifacts/      exported ONNX models and benchmark reports, not versioned
 ## Roadmap
 
 - [x] Repository setup
-- [ ] VGG-19 encoder, AdaIN layer, decoder
+- [x] VGG-19 encoder, AdaIN layer, decoder
 - [ ] Losses and data pipeline
 - [ ] Training and ablations
 - [ ] ONNX export and latency benchmark
