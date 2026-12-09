@@ -146,3 +146,73 @@ Verification state after Step 2: `uv run pytest` → 60 passed (1 slow ImageNet-
 *Model answer:* There are three failure modes to test. **Gradients:** `requires_grad=False` on every parameter, plus a backward pass asserting that `.grad` is `None` for encoder parameters and set for decoder parameters. **Optimiser:** only pass `decoder.parameters()` to the optimiser. **Mode:** a generic `model.train()` call switches every submodule to training mode. VGG has no dropout or BN up to `relu4_1`, but in general that would change behaviour, so we override `train()` to pin eval and assert `not m.training` for every submodule. In production I'd also checksum the encoder weights before and after training.
 
 ---
+
+## Step 3 — Training Objective and Data Pipeline
+
+### a) What we built and why it matters in production
+
+| File | Role |
+|---|---|
+| `src/adain/losses.py` | `content_loss`, `style_loss` (mean + std matching over `relu1_1`…`relu4_1`), and the `AdaINLoss` module that returns a `LossBreakdown(total, content, style)`. |
+| `src/adain/dataset.py` | `list_images`, `train_transform`, `ImageFolderDataset` (skips corrupt files), `InfiniteSampler`, and `build_loader`. |
+| `tests/test_losses.py` | Loss correctness: zero on identical inputs, invariance to spatial shuffles and spatial size, analytic value for a mean shift, style-batch broadcasting, float32 output under bf16 inputs, input validation. |
+| `tests/test_gradient_flow.py` | Each loss term reaches every decoder parameter with finite non-zero gradients; the encoder gets none and its weights stay bit-identical; 15 Adam steps lower the loss on a fixed batch. |
+| `tests/test_dataset.py` | Recursive discovery and extension filtering, grayscale/RGBA → RGB, crop shape and `[0, 1]` range, corrupt-file recovery, permutation-block sampling, a loader that keeps going past one epoch. |
+
+Step 2 gave us a model. Step 3 gives it something to learn from: a loss that defines "good stylisation", and a data pipeline that can feed 160k iterations without falling over. In production the important parts are the boring ones. One unreadable JPEG among the 80k MS-COCO images must not kill a 10-hour run. The loss must stay numerically stable under mixed precision. And there have to be tests that prove gradients flow where they should, because a silently frozen decoder or an accidentally trainable encoder still "trains" with a falling loss curve and wastes a GPU day before anyone notices.
+
+### b) End-to-end tensor flow
+
+```
+data/content/**.jpg                       data/style/**.jpg
+      │ list_images (recursive, sorted, extension filter)
+      ▼ ImageFolderDataset.__getitem__ → PIL open → .convert("RGB")   (corrupt → log, try next file)
+      ▼ train_transform: ToImage → Resize(shorter side = 512) → RandomCrop(256) → float32 / 255
+      ▼ DataLoader(sampler=InfiniteSampler, batch_size=8, drop_last=True)
+content (8,3,256,256)                     style (8,3,256,256)
+      │                                         │
+      └────── StyleTransferNet.transfer(content, style) ──────┘
+                 t = AdaIN(f(c), f(s))  (8,512,32,32)     style_features: 4 maps (frozen VGG)
+                 │
+                 ▼ decoder(t) → g(t) (8,3,256,256), unclamped
+                 ▼ AdaINLoss.forward(g(t), t, style_features)
+                     gen_features = encoder(g(t))        4 maps, gradients flow back through VGG ops
+                     L_c = mse(gen.relu4_1, t.detach())                              float32
+                     L_s = Σ_i mse(μ(gen_i), μ(s_i)) + mse(σ(gen_i), σ(s_i))          float32
+                     total = w_c·L_c + w_s·L_s           (paper: w_c = 1, w_s = 10)
+                 ▼ total.backward() → .grad on decoder params only
+```
+
+Details worth tracing in the code:
+- **Gradients go *through* the frozen encoder.** The encoder has `requires_grad=False` on its weights, but its operations are still differentiable with respect to their *input*. `encoder(g(t))` therefore passes gradients back into the decoder. Freezing weights is not the same as wrapping the call in `torch.no_grad()`; doing the latter on the generated branch would cut the graph and the decoder would never learn. `test_each_loss_term_reaches_every_decoder_parameter` catches exactly that bug.
+- **`t.detach()` in `content_loss`.** `t` is a regression target, not a path for gradients. Here it already has no graph (encoder frozen, inputs are data), but the detach makes the contract explicit and keeps it true if someone ever fine-tunes the encoder.
+- **Style broadcasting.** `style_loss` accepts a style batch of 1 against N generated images and expands it with `expand_as`, which is a view with no copy. Plain `F.mse_loss` on mismatched shapes would broadcast with only a warning, and on some shapes give a silently wrong reduction.
+- **Float32 losses.** Every loss upcasts with `.float()` first. Under autocast the encoder runs in fp16/bf16, and variance computed in half precision underflows or loses most of its digits. The upcast costs almost nothing because the statistics are tiny `(N, C, 1, 1)` tensors.
+- **`InfiniteSampler`** yields one full `randperm` after another from a private, seeded generator. Training is counted in iterations (160k), not epochs, so the loop just calls `next()` and never handles `StopIteration` or rebuilds an iterator, which would restart the worker processes. Every block of `len(dataset)` indices is a permutation, so coverage stays uniform whenever training stops.
+- **`drop_last=True`** keeps every batch the same shape, so AMP and `cudnn.benchmark` don't re-autotune on a ragged final batch.
+
+### c) Why these choices
+
+- **Mean/std matching vs Gram matrices for the style loss.** Gram matrices (Gatys, Johnson) capture cross-channel correlations and cost O(C²·HW). AdaIN only *transfers* channel means and standard deviations, so a Gram loss would ask the decoder for something its input never contained. Matching μ and σ is consistent with the architecture, costs O(C·HW), and in the paper gives comparable quality. Because it uses only statistics, the loss is invariant to spatial arrangement and image size; two tests assert both properties.
+- **AdaIN target `t` vs the content image's features as the content target.** Comparing with `f(c)` would pull the output back towards the original photo and fight the style loss. `t` already has the style statistics and the content layout, so the decoder only has to learn to invert it. This is the paper's key training trick.
+- **Several style layers vs only `relu4_1`.** Shallow layers (`relu1_1`, `relu2_1`) carry colour and fine texture, deeper ones carry larger patterns. Using only the bottleneck gives washed-out colours.
+- **MSE vs L1 or Euclidean norm.** The paper writes the Euclidean norm; the reference implementation uses `MSELoss`, and MSE's scale does not depend on how many elements there are. That means `style_weight=10` means the same thing at any crop size, which matters for the Step 4 ablation.
+- **Skip-and-continue on corrupt images vs raising or pre-validating.** Raising kills long jobs. Pre-validating 80k images costs minutes at every start-up. Lazy skipping with a warning and a bounded retry count (`max_retries`) keeps the run alive and still fails loudly if a whole directory is broken.
+- **`torchvision.transforms.v2` vs v1 or a custom resize.** v2 is the maintained API, works on tensors and PIL alike, and `antialias=True` avoids the aliasing artefacts that downscaling large COCO images otherwise produces, which the style loss would happily learn as "texture".
+- **Resize to 512 then random crop 256 (paper).** Resizing first keeps a sensible amount of the scene inside each crop. Cropping directly from a 4000-pixel photo would give mostly flat patches. Random crops also act as data augmentation.
+- **`persistent_workers` when `num_workers > 0`.** Combined with the infinite sampler, worker processes start once instead of every epoch, which matters a lot on Windows where every worker re-imports torch.
+
+Verification state after Step 3: `uv run pytest` → 91 passed (31 new; the slow ImageNet test is still excluded by default). `ruff check`, `ruff format --check` and `mypy --strict` are clean.
+
+### d) Interview questions
+
+**Q1. "Your encoder is frozen. How do gradients reach the decoder through it, and what bug would stop them?"**
+*Model answer:* Freezing sets `requires_grad=False` on the encoder's *parameters*, so autograd skips computing their gradients. The operations themselves (convolutions, ReLUs, pooling) are still differentiable with respect to their inputs, so the gradient of the loss with respect to `g(t)` is computed by backpropagating through the encoder graph, then continues into the decoder. The classic bug is to run the encoder on the generated image inside `torch.no_grad()` or to `.detach()` its output, "because the encoder is frozen". That builds no graph, the loss has no path to the decoder, and either `backward()` errors or, if another term still connects, that term silently stops contributing. I guard against it with a test that turns on one loss term at a time and asserts every decoder parameter gets a finite, non-zero gradient.
+
+**Q2. "Why match channel mean and std instead of using a Gram matrix loss?"**
+*Model answer:* It comes down to consistency with the model. AdaIN only injects the per-channel μ and σ of the style features, so that's all the decoder can be expected to reproduce; a Gram loss would penalise cross-channel correlations the architecture never transfers. It's also cheaper, O(C·HW) against O(C²·HW), and invariant to spatial size, which allows content and style crops of different sizes. The trade-off is that correlations between channels are lost, so styles with strongly structured texture are reproduced less faithfully. Later work such as WCT and Avatar-Net addresses that with whitening and colouring of the full covariance.
+
+**Q3. "Training runs 160k iterations over 80k images. How do you design the data loader, and what goes wrong with a naive version?"**
+*Model answer:* A naive loop does `for epoch: for batch in loader`. With iteration-based training you end up writing `try: next(it) except StopIteration: it = iter(loader)`, which re-spawns worker processes every epoch and makes resuming from a checkpoint awkward. I use an infinite sampler that yields successive seeded permutations, so one iterator lives for the whole run and the data order is reproducible. Then the failure modes: corrupt or CMYK/grayscale/RGBA images (convert to RGB, skip unreadable files with a log line and a bounded retry), ragged last batches (`drop_last=True`), slow host-to-GPU copies (`pin_memory`), worker start-up cost (`persistent_workers`), and the classic NumPy RNG duplication across forked workers, which I avoid by doing randomness through torch, which seeds each worker differently.
+
+---
