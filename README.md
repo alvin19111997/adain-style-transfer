@@ -35,8 +35,8 @@ artifacts/      exported ONNX models and benchmark reports, not versioned
 ## Roadmap
 
 - [x] Repository setup
-- [ ] VGG-19 encoder (original `vgg_normalised.pth` weights), AdaIN layer, decoder
+- [ ] VGG-19 encoder, AdaIN layer, decoder
 - [ ] Losses and data pipeline
-- [ ] Training on Kaggle GPUs and ablations
+- [ ] Training and ablations
 - [ ] ONNX export and latency benchmark
-- [ ] FastAPI service, web UI, deployment to Hugging Face Spaces and Render
+- [ ] FastAPI service, web UI, Docker deployment
