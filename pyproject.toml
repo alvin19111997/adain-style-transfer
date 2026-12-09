@@ -1,0 +1,73 @@
+[project]
+name = "adain-style-transfer"
+version = "0.1.0"
+description = "Arbitrary real-time neural style transfer with Adaptive Instance Normalization (Huang & Belongie, 2017)."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+    "torch>=2.5",
+    "torchvision>=0.20",
+    "numpy>=2.0",
+    "pillow>=11.0",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+export = [
+    "onnx>=1.17",
+    "onnxruntime>=1.20",
+]
+serve = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "python-multipart>=0.0.18",
+    "onnxruntime>=1.20",
+]
+
+[project.scripts]
+adain-config = "adain.config:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-cov>=6.0",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "httpx>=0.28",
+]
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/adain"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --strict-config"
+markers = [
+    "slow: long-running tests excluded from the default CI run",
+    "gpu: tests that require a CUDA device",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "N", "SIM", "RUF", "PT"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["torchvision.*", "onnxruntime.*"]
+ignore_missing_imports = true
