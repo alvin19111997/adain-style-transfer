@@ -1,0 +1,17 @@
+.git
+.venv
+.env
+**/__pycache__
+.pytest_cache
+.mypy_cache
+.ruff_cache
+data
+checkpoints
+notebooks
+docs
+tests
+scripts
+artifacts/*
+!artifacts/adain.onnx
+*.pt
+*.pth

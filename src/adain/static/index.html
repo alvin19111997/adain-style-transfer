@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AdaIN Style Transfer</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #f6f5f2; --panel: #ffffff; --ink: #1c1b19; --muted: #6b6862;
+    --line: #e2dfd8; --accent: #2f5d50; --accent-ink: #ffffff; --error: #a3332b;
+    --radius: 12px;
+    color-scheme: light dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151514; --panel: #1f1e1c; --ink: #ecebe7; --muted: #a29f97;
+      --line: #34322e; --accent: #7fb8a4; --accent-ink: #10201b; --error: #f08a80;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  header, main { max-width: 1120px; margin: 0 auto; padding: 0 20px; }
+  header { padding-top: 28px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 16px; }
+  h1 { font-size: 1.5rem; margin: 0; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); margin: 0; }
+  .status { margin-left: auto; font-size: 0.875rem; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: #3a9d6e; } .dot.bad { background: var(--error); }
+  main { display: grid; grid-template-columns: minmax(0, 340px) minmax(0, 1fr); gap: 20px; padding-top: 20px; padding-bottom: 40px; }
+  @media (max-width: 820px) { main { grid-template-columns: minmax(0, 1fr); } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; }
+  .controls { display: flex; flex-direction: column; gap: 16px; }
+  .drop {
+    position: relative; display: grid; place-items: center; aspect-ratio: 4 / 3;
+    border: 1.5px dashed var(--line); border-radius: 10px; overflow: hidden; cursor: pointer;
+    color: var(--muted); text-align: center; font-size: 0.9rem; background: var(--bg);
+  }
+  .drop:focus-within, .drop.over { border-color: var(--accent); }
+  .drop img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  .drop img + span { visibility: hidden; }
+  .drop input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+  .label { font-weight: 600; font-size: 0.875rem; margin-bottom: 6px; display: flex; justify-content: space-between; }
+  .label output { font-variant-numeric: tabular-nums; color: var(--muted); font-weight: 500; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 0.9rem; }
+  select { font: inherit; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); }
+  .result { display: flex; flex-direction: column; gap: 12px; min-height: 360px; }
+  .canvas {
+    flex: 1; display: grid; place-items: center; border-radius: 10px; background: var(--bg);
+    min-height: 320px; overflow: hidden; position: relative;
+  }
+  .canvas img { max-width: 100%; max-height: 70vh; display: block; }
+  .canvas.busy img { opacity: 0.55; transition: opacity 0.2s; }
+  .placeholder { color: var(--muted); text-align: center; padding: 24px; }
+  .meta { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; color: var(--muted); font-size: 0.875rem; }
+  .meta a { margin-left: auto; }
+  a.button {
+    background: var(--accent); color: var(--accent-ink); text-decoration: none;
+    padding: 6px 14px; border-radius: 8px; font-weight: 600; font-size: 0.875rem;
+  }
+  a.button[aria-disabled=true] { opacity: 0.4; pointer-events: none; }
+  .error { color: var(--error); font-size: 0.9rem; min-height: 1.2em; }
+</style>
+</head>
+<body>
+<header>
+  <h1>AdaIN Style Transfer</h1>
+  <p class="sub">Arbitrary style transfer in one forward pass (Huang &amp; Belongie, 2017).</p>
+  <div class="status" aria-live="polite"><span class="dot" id="dot"></span><span id="status">Checking model…</span></div>
+</header>
+<main>
+  <section class="panel controls" aria-label="Inputs">
+    <div>
+      <div class="label">Content image</div>
+      <label class="drop" id="content-drop">
+        <span>Drop or choose a photo</span>
+        <input type="file" id="content" accept="image/jpeg,image/png,image/webp" aria-label="Content image">
+      </label>
+    </div>
+    <div>
+      <div class="label">Style image</div>
+      <label class="drop" id="style-drop">
+        <span>Drop or choose an artwork</span>
+        <input type="file" id="style" accept="image/jpeg,image/png,image/webp" aria-label="Style image">
+      </label>
+    </div>
+    <div>
+      <label class="label" for="alpha">Style strength <output id="alpha-value" for="alpha">1.00</output></label>
+      <input type="range" id="alpha" min="0" max="1" step="0.05" value="1">
+    </div>
+    <div class="row">
+      <label for="preserve">Keep original colours</label>
+      <input type="checkbox" id="preserve">
+    </div>
+    <div class="row">
+      <label for="size">Output size</label>
+      <select id="size">
+        <option value="256">256 px</option>
+        <option value="512" selected>512 px</option>
+        <option value="768">768 px</option>
+        <option value="1024">1024 px</option>
+      </select>
+    </div>
+  </section>
+  <section class="panel result" aria-label="Result">
+    <div class="canvas" id="canvas">
+      <p class="placeholder" id="placeholder">Choose a content image and a style image to begin.</p>
+    </div>
+    <div class="error" id="error" role="alert"></div>
+    <div class="meta">
+      <span id="latency"></span>
+      <span id="dims"></span>
+      <a class="button" id="download" download="stylized.png" aria-disabled="true" href="#">Download PNG</a>
+    </div>
+  </section>
+</main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const files = { content: null, style: null };
+  let controller = null;
+  let timer = null;
+  let lastUrl = null;
+
+  function setStatus(ok, text) {
+    $("dot").className = "dot " + (ok ? "ok" : "bad");
+    $("status").textContent = text;
+  }
+
+  fetch("health").then((r) => r.json()).then((h) => {
+    setStatus(h.model_loaded, h.model_loaded ? `Model ready · v${h.version}` : "Model not loaded");
+  }).catch(() => setStatus(false, "Server unreachable"));
+
+  function preview(kind, file) {
+    const drop = $(kind + "-drop");
+    let img = drop.querySelector("img");
+    if (!img) { img = document.createElement("img"); img.alt = kind + " preview"; drop.prepend(img); }
+    img.src = URL.createObjectURL(file);
+  }
+
+  function attach(kind) {
+    const input = $(kind), drop = $(kind + "-drop");
+    input.addEventListener("change", () => {
+      if (input.files[0]) { files[kind] = input.files[0]; preview(kind, files[kind]); schedule(0); }
+    });
+    ["dragenter", "dragover"].forEach((e) => drop.addEventListener(e, (ev) => { ev.preventDefault(); drop.classList.add("over"); }));
+    ["dragleave", "drop"].forEach((e) => drop.addEventListener(e, () => drop.classList.remove("over")));
+    drop.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      const file = ev.dataTransfer.files[0];
+      if (file) { files[kind] = file; preview(kind, file); schedule(0); }
+    });
+  }
+  attach("content");
+  attach("style");
+
+  $("alpha").addEventListener("input", (e) => {
+    $("alpha-value").textContent = Number(e.target.value).toFixed(2);
+    schedule(250);
+  });
+  $("preserve").addEventListener("change", () => schedule(0));
+  $("size").addEventListener("change", () => schedule(0));
+
+  function schedule(delay) {
+    clearTimeout(timer);
+    timer = setTimeout(run, delay);
+  }
+
+  async function run() {
+    if (!files.content || !files.style) return;
+    if (controller) controller.abort();
+    controller = new AbortController();
+    const form = new FormData();
+    form.append("content", files.content);
+    form.append("style", files.style);
+    form.append("alpha", $("alpha").value);
+    form.append("preserve_color", $("preserve").checked);
+    form.append("max_side", $("size").value);
+    $("canvas").classList.add("busy");
+    $("error").textContent = "";
+    try {
+      const response = await fetch("api/stylize", { method: "POST", body: form, signal: controller.signal });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({ detail: response.statusText }));
+        throw new Error(body.detail || "Request failed");
+      }
+      const blob = await response.blob();
+      if (lastUrl) URL.revokeObjectURL(lastUrl);
+      lastUrl = URL.createObjectURL(blob);
+      let img = $("canvas").querySelector("img");
+      if (!img) { img = document.createElement("img"); img.alt = "Stylized result"; $("canvas").append(img); }
+      img.src = lastUrl;
+      $("placeholder").hidden = true;
+      $("latency").textContent = `${response.headers.get("X-Latency-Ms")} ms`;
+      $("dims").textContent = response.headers.get("X-Image-Size") || "";
+      $("download").href = lastUrl;
+      $("download").setAttribute("aria-disabled", "false");
+    } catch (err) {
+      if (err.name !== "AbortError") $("error").textContent = err.message;
+    } finally {
+      $("canvas").classList.remove("busy");
+    }
+  }
+})();
+</script>
+</body>
+</html>

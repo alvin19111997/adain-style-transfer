@@ -374,3 +374,77 @@ Verification state after Step 5: `uv run pytest` → 136 passed (15 new). `ruff 
 *Model answer:* Same weights, same inputs, same thread counts for both runtimes. Warm up before timing so first-call costs (allocations, kernel autotuning, lazy init) don't count. Report percentiles (p50 and p95) and throughput, not one mean. Use a monotonic high-resolution clock, and on GPU synchronise before reading it. For memory, peak resident set size is per-process and only goes up, so isolate each measurement in a fresh process, take a baseline after imports, and avoid construction paths that allocate transiently (here: building VGG on the meta device). Record the hardware and software versions with the results. Finally, a single-request benchmark is a starting point; production questions need a load test with concurrent requests.
 
 ---
+
+## Step 6 — FastAPI Service, Alpha-Slider UI and Docker for Hugging Face Spaces
+
+### a) What we built and why it matters in production
+
+| File | Role |
+|---|---|
+| `src/adain/inference.py` | **Torch-free** serving core: `load_session` (checks the model signature), `run_onnx`, `decode_image` (pixel budget checked before decoding, EXIF rotation), `fit_within` (longest side, multiples of 8), `to_array`/`to_image`, `preserve_color`, `encode_png`, and `StylizerEngine`. |
+| `src/adain/app.py` | `create_app` factory: `GET /` (UI), `GET /health`, `POST /api/stylize` (multipart in, PNG or JSON out), typed error envelope, concurrency limit with queue timeout, degraded mode without a model. |
+| `src/adain/static/index.html` | Single-file responsive UI: two drop zones with previews, debounced alpha slider, keep-colours toggle, output size, latency, download. Light and dark themes, no build step. |
+| `Dockerfile`, `.dockerignore`, `requirements/serve.txt`, `scripts/export_serve_requirements.py` | Two-stage, non-root image on port 7860 with ONNX Runtime and no PyTorch; serving dependencies pinned from `uv.lock` by a script. |
+| `docs/huggingface_space.md` | Local run, Docker run, Space creation (front matter, Git LFS for the model), configuration variables. |
+| `src/adain/config.py` | `InferenceConfig` gains `max_upload_pixels`, `max_concurrency`, `queue_timeout_s`, `onnx_threads`; the default backend is now ONNX. |
+| `tests/test_inference.py`, `test_app.py`, `test_serving_assets.py` | 36 tests: decoding, EXIF, pixel and byte limits, resizing rules, lossless conversions, colour preservation, engine I/O, signature check, **no torch import on the serving path**, every endpoint and error code, busy/503, lifespan loading, OpenAPI, requirements in sync with the lock, Dockerfile and UI shape. |
+
+This is the part a hiring manager clicks. It is also where most portfolio projects quietly fall over: a 10 MB phone photo, a `.heic` renamed to `.png`, two people dragging the slider at once, or a container that ships 2 GB of PyTorch to run a 27 MB model. The service is built so each of those has a defined answer: a 413, a 400, a queue with a 503 after a timeout, and a slim image.
+
+**Status:** the service, UI and image definition are done and tested, and I ran the real server and drove the UI in a browser (desktop and a 375 px phone viewport): health OK, a 320×240 stylisation in ~0.5 s, the slider re-rendering with debounce. Two things are not verified yet: `docker build` (Docker is not installed on this machine) and the actual Space deployment, which needs the trained model from Step 4.
+
+### b) End-to-end request flow
+
+```
+browser (index.html)
+  choose content + style → previews (object URLs, nothing uploaded yet)
+  slider input → 250 ms debounce → abort in-flight request → FormData POST api/stylize
+       │  relative URL, so it works under the Space's sub-path proxy
+       ▼
+uvicorn → FastAPI create_app()            lifespan: StylizerEngine.from_path(artifacts/adain.onnx)
+  POST /api/stylize  (sync def → runs in the threadpool, so the event loop never blocks)
+    StyleTransferParams(alpha, preserve_color, max_side ≤ max_image_side)   → 422 invalid_parameters
+    engine loaded?                                                           → 503 model_unavailable
+    _read_upload: content-type allow-list → 415 ; read(limit+1) > limit → 413 ; empty → 400
+    slots.acquire(timeout=queue_timeout_s)                                   → 503 busy
+    StylizerEngine.stylize
+      decode_image: header-only size check vs max_pixels → 413 ; decode → 400 ; exif_transpose → RGB
+      fit_within(max_side): LANCZOS downscale, sides floored to multiples of 8
+      to_array → (1,3,H,W) float32 → ONNX Runtime session.run(content, style, alpha)
+      to_image (clip, round) → preserve_color? (Y from output, CbCr from content) → PNG
+    slots.release() (finally)
+  ← image/png + X-Latency-Ms + X-Image-Size      or JSON StyleTransferResult with base64
+```
+
+Details worth tracing:
+- **Pixel budget before decoding.** `Image.open` reads only the header, so a 20,000 × 20,000 "decompression bomb" is rejected from its declared size before Pillow allocates 1.6 GB for it. The byte limit and the pixel limit protect against different attacks: a tiny PNG can declare enormous dimensions.
+- **Multiples of 8.** The encoder downsamples by 8 with ceil-mode pooling and the decoder upsamples by 8, so a 100-pixel side would come back as 104. Flooring to a multiple of 8 makes the output exactly the processed size.
+- **`create_app` factory and dependency injection.** Tests pass a ready `StylizerEngine` (or none) and their own `Settings`; production runs `uvicorn adain.app:create_app --factory`, which loads the model in the lifespan hook. No module-level globals, so every test gets a fresh app.
+- **Torch-free import path.** `test_serving_modules_do_not_import_torch` imports `adain.app` in a fresh interpreter and asserts `torch` never appears in `sys.modules`. ONNX session helpers moved from `export_onnx.py` (which needs torch) into `inference.py` for exactly this reason. Without the test, one stray import would silently put PyTorch back into the image.
+
+### c) Why these choices
+
+- **ONNX Runtime in the image, no PyTorch.** The CPU wheel of torch plus torchvision is around 1 GB installed, ONNX Runtime about 50 MB. Smaller images build, push and cold-start faster on Spaces, and the attack surface is smaller. Step 5 showed ORT is also somewhat faster.
+- **Pinned `requirements/serve.txt` generated from `uv.lock`.** The package's own dependency list includes torch (needed for training), so the image installs serving dependencies from an explicit, pinned list and the package itself with `--no-deps`. Generating the list from the lock, with a test that fails on drift, gives reproducible builds without maintaining versions by hand.
+- **Sync endpoint + bounded semaphore vs `async def` + unbounded.** Inference is CPU-bound; inside `async def` it would block the event loop and stall `/health`. As a sync endpoint it runs in Starlette's threadpool, and ONNX Runtime releases the GIL while it computes. The semaphore caps concurrent stylisations (each can use hundreds of MB at 1024 px) and turns overload into a fast 503 with a retryable code instead of an out-of-memory crash.
+- **Degraded mode instead of crashing at startup.** Without a model the container still starts, `/health` says `degraded`, and stylisation returns 503 `model_unavailable`. That makes a broken deployment debuggable from the outside, which matters on a platform where you only see logs.
+- **Typed error envelope.** Every failure returns `{"detail", "code"}` with a stable machine-readable `code`, documented in OpenAPI. The UI shows `detail`; a client can branch on `code`.
+- **PNG response by default, JSON+base64 optional.** Binary PNG is ~33% smaller than base64 and the browser can display it straight from a blob URL. JSON exists for clients that want metadata and the image in one body.
+- **Vanilla single-file UI.** No Node toolchain, no bundle, served from the package itself. Debounce plus `AbortController` means dragging the slider sends a handful of requests, and a stale response can never overwrite a newer one.
+- **Colour preservation in YCbCr.** Keeping the stylised luminance and the content's chrominance is the cheap variant of the paper's colour-control idea: no retraining, a few milliseconds, and the photo keeps its palette while taking on the texture.
+- **Two-stage Dockerfile, non-root UID 1000, port 7860, HEALTHCHECK.** The build stage creates a wheel so the runtime stage needs no build tools or source tree. Hugging Face Spaces runs containers as UID 1000 and routes to port 7860. The healthcheck uses Python's standard library, so no `curl` is installed.
+
+Verification state after Step 6: `uv run pytest` → 172 passed (36 new). `ruff check`, `ruff format --check` and `mypy --strict` are clean. Real server and UI exercised in a browser. Not verified here: `docker build` (no Docker on this machine) and the Space deployment (needs the trained model).
+
+### d) Interview questions
+
+**Q1. "Your image API works in testing. What breaks when real users hit it, and how did you guard against it?"**
+*Model answer:* Inputs and load. Inputs: wrong formats (content-type allow-list, then decoding errors become a 400 rather than a 500), huge files (byte limit read as `limit + 1` so we never buffer more than needed), decompression bombs (pixel count checked from the header before decoding), phone photos rotated by EXIF (`exif_transpose`), RGBA or palette images (convert to RGB), and odd dimensions (resize to multiples of 8 so the output size is exact). Load: CPU-bound inference must not block the event loop (sync endpoint in the threadpool), and memory grows with concurrent large images, so a semaphore caps concurrency and returns a 503 `busy` after a queue timeout. Plus a degraded mode and a health endpoint so failures are visible, and a stable error code on every response so clients can retry the right things.
+
+**Q2. "How do you keep the serving container small and reproducible when training needs PyTorch?"**
+*Model answer:* Separate the training and serving dependency sets and enforce the boundary. Serving goes through ONNX, so the serving code path imports only NumPy, Pillow, ONNX Runtime and FastAPI; a test imports the app in a fresh interpreter and fails if torch is loaded. The image installs a pinned requirements file generated from the lock file (only the serving closure), then the package with `--no-deps`. A second test fails if the generated file drifts from the lock. Multi-stage build, slim base, non-root user, no compilers in the final stage. Result: tens of MB of runtime dependencies instead of a gigabyte, and the same versions as CI.
+
+**Q3. "Why `def` and not `async def` for the inference endpoint? Wouldn't async be faster?"**
+*Model answer:* Async helps when a request spends its time waiting on I/O. Inference spends its time on the CPU. Inside an `async def`, a 500 ms model call blocks the event loop, so every other request, including health checks, waits behind it. A plain `def` endpoint runs in a worker thread, and ONNX Runtime releases the GIL during computation, so several requests can make progress on multiple cores while the loop stays responsive. You still need to bound concurrency, because the threadpool is large and each inference uses real memory; that's the semaphore. To scale beyond one machine you add replicas behind a load balancer, or move to a dedicated inference server with dynamic batching.
+
+---

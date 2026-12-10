@@ -37,6 +37,17 @@ def network(encoder: VGGEncoder, decoder: Decoder) -> StyleTransferNet:
     return StyleTransferNet(encoder, decoder)
 
 
+@pytest.fixture(scope="session")
+def onnx_model(encoder: VGGEncoder, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnx")
+    from adain.export_onnx import export_onnx
+
+    torch.manual_seed(1)
+    network = StyleTransferNet(encoder, Decoder()).eval()
+    return export_onnx(network, tmp_path_factory.mktemp("model") / "adain.onnx", sample_size=64)
+
+
 @pytest.fixture
 def image_dirs(tmp_path: Path) -> tuple[Path, Path]:
     content, style = tmp_path / "content", tmp_path / "style"

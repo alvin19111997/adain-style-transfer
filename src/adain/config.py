@@ -96,11 +96,15 @@ class TrainConfig(_Section):
 class InferenceConfig(_Section):
     """Serving-time defaults and guardrails."""
 
-    backend: InferenceBackend = InferenceBackend.PYTORCH
+    backend: InferenceBackend = InferenceBackend.ONNX
     default_alpha: float = Field(default=1.0, ge=0.0, le=1.0)
     max_image_side: int = Field(default=1024, ge=64, le=4096)
     max_upload_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
+    max_upload_pixels: int = Field(default=40_000_000, gt=0)
     allowed_content_types: tuple[str, ...] = ("image/jpeg", "image/png", "image/webp")
+    max_concurrency: int = Field(default=2, ge=1)
+    queue_timeout_s: float = Field(default=10.0, gt=0.0)
+    onnx_threads: int | None = Field(default=None, ge=1)
 
 
 class Settings(BaseSettings):

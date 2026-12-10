@@ -12,19 +12,17 @@ from typing import Any, Final
 
 import numpy as np
 import onnx
-import onnxruntime as ort
 import torch
 from torch import Tensor, nn
 
 from adain.adain import adaptive_instance_norm
 from adain.config import get_settings
+from adain.inference import INPUT_NAMES, OUTPUT_NAME, load_session, run_onnx
 from adain.network import StyleTransferNet
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_OPSET: Final[int] = 17
-INPUT_NAMES: Final[tuple[str, str, str]] = ("content", "style", "alpha")
-OUTPUT_NAME: Final[str] = "stylized"
 DYNAMIC_AXES: Final[dict[str, dict[int, str]]] = {
     "content": {0: "batch", 2: "content_height", 3: "content_width"},
     "style": {0: "style_batch", 2: "style_height", 3: "style_width"},
@@ -95,26 +93,9 @@ def export_onnx(
     return path
 
 
-def load_session(path: Path, *, threads: int | None = None) -> Any:
-    """Create an ONNX Runtime CPU session with all graph optimisations enabled."""
-    options = ort.SessionOptions()
-    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    if threads is not None:
-        options.intra_op_num_threads = threads
-        options.inter_op_num_threads = 1
-    return ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
-
-
 def run_session(session: Any, content: Tensor, style: Tensor, alpha: float) -> np.ndarray:
     """Run an exported graph on CPU tensors and return the ``float32`` output array."""
-    feeds = {
-        "content": content.numpy().astype(np.float32, copy=False),
-        "style": style.numpy().astype(np.float32, copy=False),
-        "alpha": np.array([alpha], dtype=np.float32),
-    }
-    outputs = session.run([OUTPUT_NAME], feeds)
-    result: np.ndarray = outputs[0]
-    return result
+    return run_onnx(session, content.numpy(), style.numpy(), alpha)
 
 
 def verify_onnx(

@@ -25,7 +25,8 @@ import numpy as np
 import torch
 
 from adain.decoder import Decoder
-from adain.export_onnx import ServingGraph, build_network, export_onnx, load_session, run_session
+from adain.export_onnx import ServingGraph, build_network, export_onnx, run_session
+from adain.inference import load_session
 from adain.network import StyleTransferNet
 from adain.vgg_encoder import VGGEncoder
 
