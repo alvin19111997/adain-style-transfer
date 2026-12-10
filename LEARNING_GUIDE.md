@@ -216,3 +216,82 @@ Verification state after Step 3: `uv run pytest` → 91 passed (31 new; the slow
 *Model answer:* A naive loop does `for epoch: for batch in loader`. With iteration-based training you end up writing `try: next(it) except StopIteration: it = iter(loader)`, which re-spawns worker processes every epoch and makes resuming from a checkpoint awkward. I use an infinite sampler that yields successive seeded permutations, so one iterator lives for the whole run and the data order is reproducible. Then the failure modes: corrupt or CMYK/grayscale/RGBA images (convert to RGB, skip unreadable files with a log line and a bounded retry), ragged last batches (`drop_last=True`), slow host-to-GPU copies (`pin_memory`), worker start-up cost (`persistent_workers`), and the classic NumPy RNG duplication across forked workers, which I avoid by doing randomness through torch, which seeds each worker differently.
 
 ---
+
+## Step 4 — Training Loop, Checkpointing and Ablation Tooling
+
+### a) What we built and why it matters in production
+
+| File | Role |
+|---|---|
+| `src/adain/train.py` | `Trainer` (one optimisation step, `fit` loop, JSONL metrics, atomic checkpoints with pruning, resume, decoder export), `amp_policy`, `learning_rate_at`, `run_training`, `with_overrides`, and the `adain-train` CLI. |
+| `src/adain/ablation.py` | `evaluate`, `alpha_sweep`, `style_weight_sweep`, CSV and Markdown writers, and the `adain-ablate` CLI. |
+| `src/adain/dataset.py` | New `eval_transform` and `load_batch`: a deterministic centre-cropped evaluation batch. |
+| `tests/test_train.py`, `tests/test_ablation.py` | 26 tests: LR schedule, AMP policy per device, decoder-only updates, gradient clipping, logging/checkpoint cadence, pruning and atomic writes, **resume equals an uninterrupted run**, NaN skipping and abort, end-to-end training plus resume, both CLIs. |
+
+Training is where a portfolio project usually stops being a notebook. A real 160k-iteration run takes hours, so it has to survive pre-emption (spot instances, a laptop going to sleep, an OOM at hour six), give you numbers you can watch while it runs, and leave artifacts that the next steps (ONNX export, the API) can load without knowing anything about training. The ablation turns "it looks stylised" into a table you can defend in an interview: how much content you lose for how much style, as a function of `alpha` at inference and `style_weight` at training.
+
+**Status:** the code is verified on synthetic images on CPU. The actual run on MS-COCO + WikiArt with ImageNet VGG weights (~14 GB of downloads) and the real ablation numbers are still to do, and need a GPU and a working connection.
+
+### b) End-to-end data flow
+
+```
+adain-train --style-weight 10 --max-iterations 160000 [--resume]
+  │ main → with_overrides(get_settings(), train=..., paths=...)     validated copies of frozen config
+  ▼ run_training(settings)
+      seed_everything(seed) → network_factory() or StyleTransferNet.from_config   same init per seed
+      AdaINLoss(network.encoder, w_c, w_s)
+      Trainer(...) → Adam(decoder params only), amp_policy(device), GradScaler
+      resume? latest_checkpoint(dir) → load_checkpoint: decoder, optimizer, scaler, iteration, RNG
+      build_loader(content_dir, seed = seed + iteration)                 data order does not replay
+      build_loader(style_dir,   seed = seed + iteration + 1_000_000_007) decorrelated from content
+  ▼ Trainer.fit(iter(content), iter(style), max_iterations)
+      loop: step(content, style)
+        lr = base / (1 + decay·iteration) → every param_group
+        autocast(bf16 | fp16 | off): transfer → decoder → AdaINLoss       losses in float32
+        non-finite total? → skip, count, raise after 10 in a row
+        scaler.scale(loss) → backward → unscale_ → clip_grad_norm_ → scaler.step → update
+      every log_interval:        .item() once → metrics.jsonl line + log line
+      every checkpoint_interval: torch.save(tmp) → os.replace → prune to keep_last
+  ▼ export_decoder → checkpoints/decoder_final.pth   (state_dict only, for Step 5 ONNX export)
+
+adain-ablate --style-weights 1 5 10 20 --alphas 0 .25 .5 .75 1
+  load_batch(content_dir), load_batch(style_dir)   fixed centre crops, same for every run
+  for w in weights: run_training(style_weight=w, checkpoint_dir=out/sw_<w>)  shared seed → shared init
+                    alpha_sweep: network(c, s, α).clamp(0,1) → encoder
+                      content_distance = mse(relu4_1(g), relu4_1(c))       vs ORIGINAL content
+                      style_distance   = Σ mean/std mse over 4 layers vs style
+  → ablation.csv + ablation.md
+```
+
+Details worth tracing:
+- **Resume equivalence test.** `test_resume_matches_uninterrupted_run` trains 4 steps straight through, then 2 steps → checkpoint → a *differently initialised* network loads it → 2 more steps, and asserts the decoders are identical. That single test proves the checkpoint carries everything that matters: weights, Adam's moment estimates, the iteration counter that drives the LR schedule, and the RNG. Drop the optimizer state from the checkpoint and it fails immediately.
+- **Why the ablation measures against the original content, not `t`.** Training compares with the AdaIN target `t` because that is the regression goal. The ablation asks a user-facing question ("how much of my photo survives?"), so it compares with `f(c)` and scores the clamped image the API will actually return.
+- **Metrics stay on the GPU between log lines.** `step` returns detached tensors; `.item()` (which forces a GPU→CPU sync) runs only every `log_interval` steps. The one per-step sync is the `isfinite` guard.
+- **NaN is written as `null`.** `json.dumps(allow_nan=False)` would refuse NaN, and Python's default writes `NaN`, which is not valid JSON and breaks `jq`, pandas and most log shippers.
+
+### c) Why these choices
+
+- **bf16 without a scaler vs fp16 with GradScaler.** fp16 has 5 exponent bits, so small gradients underflow to zero and you need dynamic loss scaling. bf16 has float32's 8 exponent bits (less mantissa), so it doesn't underflow and needs no scaler. `amp_policy` picks bf16 on Ampere+ GPUs, falls back to fp16 + scaler on older ones, and turns AMP off on CPU/MPS where autocast for convolutions is slow or patchy. The losses are upcast to float32 regardless (Step 3).
+- **`torch.save` to a temp file then `os.replace` vs saving in place.** A crash mid-write leaves a truncated checkpoint. If that was your only one, the run is lost. `os.replace` is atomic on the same filesystem on both POSIX and Windows, so the checkpoint file is always either the old complete one or the new complete one.
+- **Keep the last N checkpoints vs only one or all.** One file has no fallback if it turns out to be corrupt or from a diverged run; keeping all fills the disk (each is ~40 MB with Adam state). `keep_last=3` is the usual compromise.
+- **Checkpoint only the decoder vs the whole network.** The encoder is frozen and rebuilt from ImageNet weights, so saving it would add 50+ MB per checkpoint and nothing else.
+- **JSONL metrics vs TensorBoard or W&B.** No extra dependency or account, append-only (safe across resumes), one `pandas.read_json(lines=True)` away from a plot, and trivial to ship to any log system. TensorBoard or W&B can be added later as a sink without touching the loop.
+- **Iteration-based schedule and inverse-time LR decay.** Matches the reference implementation (`lr / (1 + 5e-5·i)`), so results are comparable with the paper. Counting skipped NaN steps as iterations keeps the LR schedule and resume offsets consistent.
+- **Skip-then-abort on non-finite losses vs crash immediately or ignore.** A single NaN batch (one bad image, a transient overflow) shouldn't kill an hours-long run, but a model that has actually diverged should stop instead of burning GPU time. Ten consecutive non-finite losses is the line.
+- **`network_factory` and `with_overrides` instead of globals.** Tests inject a tiny random-weight network and temp directories; the ablation creates per-run settings without mutating the frozen config; and `with_overrides` re-validates, so `crop_size > image_size` is rejected even when set from the CLI.
+- **Same seed for every ablation run.** All decoders start from identical weights and see the same data order, so a difference in the table comes from `style_weight`, not from luck.
+
+Verification state after Step 4 (code): `uv run pytest` → 117 passed (26 new). `ruff check`, `ruff format --check` and `mypy --strict` are clean. Real training run and ablation numbers: pending.
+
+### d) Interview questions
+
+**Q1. "Your training job got pre-empted at iteration 90k. Walk me through what makes resume correct, and how you'd prove it."**
+*Model answer:* A checkpoint needs everything that affects future updates, not just the weights: the decoder's `state_dict`, the optimizer state (Adam's first and second moments; without them the first few hundred steps after resume behave like a fresh start with the wrong effective step size), the GradScaler state if using fp16, the iteration counter (it drives the LR schedule), and the RNG state. The data pipeline must also not replay epoch one, so I offset the sampler seed by the restored iteration. The write is atomic (temp file + `os.replace`) so a crash during saving can't corrupt the only checkpoint, and I keep the last few. To prove it, I have a test that trains N steps continuously and N/2 + checkpoint + load + N/2 from a differently initialised model, and asserts the weights are identical. That test fails the moment any piece of state is missing.
+
+**Q2. "fp16 vs bf16 for mixed-precision training — what's the difference and when do you need a GradScaler?"**
+*Model answer:* Both are 16-bit, but fp16 spends its bits on mantissa (10 bits) with only 5 exponent bits, so its range tops out around 65k and small values underflow; bf16 keeps float32's 8-bit exponent with 7 mantissa bits, so it has the same range and less precision. With fp16, small gradients flush to zero, so you multiply the loss by a large scale before backward and unscale before the optimizer step; GradScaler does this dynamically and skips steps that overflow. bf16 doesn't need that. In practice: bf16 on A100/H100/RTX 30xx and newer, fp16 + GradScaler on V100/T4. Reductions like variance or softmax denominators should still run in float32, which is why my losses upcast. And if you clip gradients with a scaler, you must `unscale_` first or you're clipping the scaled values.
+
+**Q3. "How would you design an ablation for the content–style trade-off, and what would make you distrust the results?"**
+*Model answer:* Two knobs: `style_weight` at training and `alpha` at inference. I train one decoder per weight from the same seed, so initialisation and data order are identical, then sweep alpha on a fixed held-out batch for each, and measure content distance to the original photo's features and style distance to the style statistics, on clamped outputs as served. I'd plot it as a trade-off curve, not pick a single number. I'd distrust it if runs are too short to converge (curves should flatten in `metrics.jsonl`), if there's one seed only (I'd repeat with 2–3 seeds and show spread), if the eval set overlaps training, or if the metric is the same one being optimised, since a perceptual-loss score rewards whatever the loss rewards. So I'd also include a small human preference check or a separate metric like LPIPS or SSIM to the content image.
+
+---

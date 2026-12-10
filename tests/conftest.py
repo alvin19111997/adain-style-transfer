@@ -1,7 +1,9 @@
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 import torch
+from PIL import Image
 
 from adain.config import get_settings
 from adain.decoder import Decoder
@@ -33,3 +35,13 @@ def decoder() -> Decoder:
 @pytest.fixture
 def network(encoder: VGGEncoder, decoder: Decoder) -> StyleTransferNet:
     return StyleTransferNet(encoder, decoder)
+
+
+@pytest.fixture
+def image_dirs(tmp_path: Path) -> tuple[Path, Path]:
+    content, style = tmp_path / "content", tmp_path / "style"
+    for root, base in ((content, 40), (style, 160)):
+        root.mkdir()
+        for i in range(3):
+            Image.new("RGB", (80, 64), (base + 20 * i, 90, 255 - base)).save(root / f"{i}.png")
+    return content, style

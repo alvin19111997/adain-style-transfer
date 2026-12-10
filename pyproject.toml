@@ -29,6 +29,8 @@ serve = [
 
 [project.scripts]
 adain-config = "adain.config:main"
+adain-train = "adain.train:main"
+adain-ablate = "adain.ablation:main"
 
 [dependency-groups]
 dev = [

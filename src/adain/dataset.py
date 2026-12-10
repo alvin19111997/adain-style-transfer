@@ -55,6 +55,31 @@ def train_transform(image_size: int, crop_size: int) -> Transform:
     return transform
 
 
+def eval_transform(image_size: int) -> Transform:
+    """Deterministic resize of the shorter side and centre crop to ``image_size``."""
+    transform: Transform = v2.Compose(
+        [
+            v2.ToImage(),
+            v2.Resize(image_size, antialias=True),
+            v2.CenterCrop(image_size),
+            v2.ToDtype(torch.float32, scale=True),
+        ]
+    )
+    return transform
+
+
+def load_batch(root: Path, count: int, image_size: int) -> Tensor:
+    """Load the first ``count`` images under ``root`` as a deterministic ``(N, 3, S, S)`` batch.
+
+    Raises:
+        ValueError: If ``count`` is not positive.
+    """
+    if count < 1:
+        raise ValueError("count must be positive")
+    dataset = ImageFolderDataset(root, eval_transform(image_size))
+    return torch.stack([dataset[i] for i in range(min(count, len(dataset)))])
+
+
 class ImageFolderDataset(Dataset[Tensor]):
     """Flat collection of RGB images loaded from a directory tree.
 
