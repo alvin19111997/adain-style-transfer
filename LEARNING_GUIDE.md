@@ -297,3 +297,80 @@ Verification state after Step 4 (code): `uv run pytest` → 121 passed (30 new).
 *Model answer:* Two knobs: `style_weight` at training and `alpha` at inference. I train one decoder per weight from the same seed, so initialisation and data order are identical, then sweep alpha on a fixed held-out batch for each, and measure content distance to the original photo's features and style distance to the style statistics, on clamped outputs as served. I'd plot it as a trade-off curve, not pick a single number. I'd distrust it if runs are too short to converge (curves should flatten in `metrics.jsonl`), if there's one seed only (I'd repeat with 2–3 seeds and show spread), if the eval set overlaps training, or if the metric is the same one being optimised, since a perceptual-loss score rewards whatever the loss rewards. So I'd also include a small human preference check or a separate metric like LPIPS or SSIM to the content image.
 
 ---
+
+## Step 5 — ONNX Export and PyTorch vs ONNX Runtime Benchmark
+
+### a) What we built and why it matters in production
+
+| File | Role |
+|---|---|
+| `src/adain/export_onnx.py` | `ServingGraph` (alpha as a tensor input, output clamped), `export_onnx` (dynamic axes, atomic write, `onnx.checker`), `load_session`, `run_session`, `verify_onnx` (PyTorch vs ORT parity over shapes and alphas), `build_network`, `adain-export` CLI. |
+| `src/adain/benchmark.py` | `time_callable`, `summarize` (p50/p95/mean/throughput), cross-platform `current_rss_bytes`/`peak_rss_bytes`, `run_spec` (one measurement), `run_benchmark` (one spawned process per backend × size), Markdown/JSON writers, `adain-benchmark` CLI. |
+| `tests/test_export_onnx.py`, `tests/test_benchmark.py` | 15 tests: valid model and atomic write, symbolic dynamic dims, parity < 1e-4 on two shapes × three alphas, mismatch detection, runtime alpha and clamping, style broadcasting, CLI loads trained decoder weights into the graph, latency statistics, fake-clock timing, RSS readings, in-process and isolated benchmark runs. |
+
+ONNX is the hand-off point between "research code" and "something you can deploy". The API in Step 6 will load one `.onnx` file with ONNX Runtime: no PyTorch in the serving image (about 1.5 GB smaller), the same file runs on CPU, CUDA, DirectML or mobile runtimes, and the graph is frozen, so nobody can accidentally change model behaviour by editing Python. The benchmark gives an evidence-based answer to "is the conversion worth it?", instead of the usual unmeasured claim that ONNX is faster.
+
+### b) End-to-end flow
+
+```
+adain-export --decoder checkpoints/decoder_final.pth
+  build_network → StyleTransferNet.from_config + decoder.load_state_dict
+  export_onnx(network, artifacts/adain.onnx, opset=17)
+    ServingGraph.forward(content, style, alpha)            alpha is a (1,) tensor INPUT
+      encode(content), encode(style) → adaptive_instance_norm
+      w = alpha.clamp(0,1) → w·t + (1−w)·f(c) → decoder → clamp(0,1)
+    torch.onnx.export(dynamo=False, dynamic_axes=batch/H/W for content, style, output)
+    write adain.onnx.tmp → onnx.checker.check_model(full_check) → os.replace
+  verify_onnx: for (256×256), (320×192) × alpha {0, .5, 1}:
+    PyTorch ServingGraph vs ORT session → max |Δ| must be ≤ 1e-4         (got ~7e-8)
+
+adain-benchmark --sizes 256 512 --runs 20
+  parent: save full state_dict → weights.pt ; export → adain.onnx          identical weights
+  for size, backend: spawn a fresh process → run_spec
+    rss0 (after imports) → load model → rss_loaded → warmup → 20 timed calls → peak RSS
+      pytorch:     build on meta device → load_state_dict(assign=True) → inference_mode
+      onnxruntime: SessionOptions(ORT_ENABLE_ALL, intra_op_threads = same as torch)
+  → benchmark.json + benchmark.md (speed-up = torch p50 / backend p50)
+```
+
+**Measured on this machine** (AMD Ryzen 7 5800X, 8 threads for both runtimes, batch 1, random weights, which don't change the compute):
+
+| backend | size | p50 ms | p95 ms | img/s | model MB | peak MB | speed-up |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| PyTorch FP32 | 256 | 266.5 | 283.6 | 3.77 | 28 | 165 | 1.00x |
+| ONNX Runtime | 256 | 221.3 | 283.9 | 4.62 | 38 | 153 | 1.20x |
+| PyTorch FP32 | 512 | 1311.2 | 1327.4 | 0.77 | 28 | 414 | 1.00x |
+| ONNX Runtime | 512 | 1152.6 | 1232.1 | 0.86 | 36 | 480 | 1.14x |
+
+At 64 px the gap was 1.37x. Reading the table honestly:
+- **The speed-up shrinks as images grow.** At small sizes a good share of PyTorch's time is per-op Python and dispatch overhead, which ORT removes. At 512 px the time is dominated by the convolutions themselves, and both runtimes call highly tuned CPU kernels, so there is less left to win. ORT's graph fusions (conv + ReLU, constant folding of the normalisation) give the remaining ~15%.
+- **ORT's peak memory is higher at 512 px.** Its CPU memory arena keeps freed buffers for reuse, trading memory for fewer allocations. `enable_cpu_mem_arena=False` lowers the peak at some latency cost; for a server with many concurrent requests the arena is usually the right default.
+- **This is a CPU, batch-1, single-request measurement.** It says nothing yet about throughput under concurrency, GPU execution or quantised models.
+
+### c) Why these choices
+
+- **`alpha` as a graph input vs one export per alpha or a constant.** Tracing turns a Python float into a constant, so a naive export bakes `alpha=1.0` into the graph and the UI slider in Step 6 would do nothing. As a `(1,)` tensor input it is a live value, clamped inside the graph so a bad client value can't produce garbage.
+- **Clamp inside the graph.** Training keeps the output unclamped (Step 2). Serving always clamps, so it belongs in the served artifact, not in every client.
+- **Dynamic axes for batch, height and width.** Users upload any aspect ratio, and the style batch is its own axis so one style can broadcast across a batch of content images. `verify_onnx` checks two different shapes and a content batch of 2 with a style batch of 1, because an export can pass at the tracing shape and silently fail at others.
+- **Legacy TorchScript exporter (`dynamo=False`) vs the new `torch.export`-based exporter.** Since PyTorch 2.9 the dynamo exporter is the default, and it is the long-term path. It needs the `onnxscript` package, which is not in our lock, and on this connection every new dependency costs real time. The legacy exporter handles this model's ops (reflection pad, nearest upsample, ceil-mode pooling, instance statistics) correctly, parity is ~1e-7, and the deprecation warning is left visible in the test output on purpose. Migrating is a small, separate change.
+- **Opset 17.** Modern enough for every op here, and supported by every ONNX Runtime from the last few years, including mobile and web builds.
+- **ONNX Runtime vs TorchScript or `torch.compile`.** TorchScript is deprecated; `torch.compile` speeds up PyTorch but still ships PyTorch. ORT gives a small, PyTorch-free serving image and the same model on several hardware back-ends. TensorRT or OpenVINO would be faster still on their own hardware, at the cost of portability.
+- **Atomic write and `onnx.checker(full_check=True)` before replacing.** A half-written or invalid model can never land at the path the API loads.
+- **One spawned process per measurement.** The OS tracks peak resident memory per process and never lowers it, so measuring two backends in one process would attribute one backend's peak to the other. Spawning (not forking) also gives each run a clean thread pool.
+- **Meta-device construction for the PyTorch side.** `VGGEncoder(weights=None)` builds the whole torchvision VGG-19 before truncating it, including about 120M classifier parameters. Built normally, that transient ~500 MB allocation would show up in PyTorch's peak and make the comparison unfair. On the `meta` device no memory is allocated, and `load_state_dict(assign=True)` attaches the real tensors.
+- **Same thread count, warm-up, p50/p95 rather than mean only.** Unequal thread pools are the most common way benchmarks lie. Warm-up excludes one-off costs (allocator growth, kernel selection). The median is robust to the odd OS hiccup, and p95 is what users feel.
+
+Verification state after Step 5: `uv run pytest` → 136 passed (15 new). `ruff check`, `ruff format --check` and `mypy --strict` are clean. The ONNX tests skip automatically when the `export` extra is not installed.
+
+### d) Interview questions
+
+**Q1. "How do you know your ONNX export is correct?"**
+*Model answer:* Three layers. Structural: `onnx.checker` with `full_check`, so shape inference runs over the whole graph. Numerical: run the PyTorch module and the ONNX Runtime session on the same inputs and assert a max absolute difference (here ≤ 1e-4; we see ~7e-8). Coverage: do that at several input shapes, not just the one used for tracing, and over the runtime inputs that matter, here alpha 0, 0.5 and 1 and a style batch that broadcasts. Tracing records one execution path, so data-dependent Python control flow or a shape baked in as a constant passes at the trace shape and breaks elsewhere. I also test that the trained weights actually ended up in the graph, by comparing an initializer with the decoder's first conv weight, and that the alpha input really changes the output.
+
+**Q2. "You converted to ONNX and only got 1.15x. Why so little, and how would you get more?"**
+*Model answer:* This model is convolution-bound at real image sizes, and PyTorch's eager CPU path already calls optimised conv kernels, so ORT's wins are fusion and removing Python and dispatch overhead. That is why the gap is 1.37x at 64 px but 1.14x at 512 px. To go further: quantise to INT8 (dynamic quantisation does little for convs; static quantisation with a calibration set of real images, then re-check visual quality and the style/content distances from the Step 4 ablation); use a GPU execution provider with FP16; cap the input size, since cost grows with pixel count; or use a hardware-specific runtime (TensorRT, OpenVINO). And measure the metric that matters for the product: p95 under concurrent load, not batch-1 median.
+
+**Q3. "How do you benchmark inference latency and memory without fooling yourself?"**
+*Model answer:* Same weights, same inputs, same thread counts for both runtimes. Warm up before timing so first-call costs (allocations, kernel autotuning, lazy init) don't count. Report percentiles (p50 and p95) and throughput, not one mean. Use a monotonic high-resolution clock, and on GPU synchronise before reading it. For memory, peak resident set size is per-process and only goes up, so isolate each measurement in a fresh process, take a baseline after imports, and avoid construction paths that allocate transiently (here: building VGG on the meta device). Record the hardware and software versions with the results. Finally, a single-request benchmark is a starting point; production questions need a load test with concurrent requests.
+
+---

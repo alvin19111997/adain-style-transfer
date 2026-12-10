@@ -31,6 +31,8 @@ serve = [
 adain-config = "adain.config:main"
 adain-train = "adain.train:main"
 adain-ablate = "adain.ablation:main"
+adain-export = "adain.export_onnx:main"
+adain-benchmark = "adain.benchmark:main"
 
 [dependency-groups]
 dev = [
