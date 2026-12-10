@@ -153,3 +153,41 @@ def test_cli_writes_csv_and_table(
     assert (out / "ablation.csv").is_file()
     assert (out / "ablation.md").read_text(encoding="utf-8").count("\n") == 6
     assert "| 5 | 1.00 |" in capsys.readouterr().out
+
+
+def test_cli_uses_held_out_eval_dirs(
+    image_dirs: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    content, style = image_dirs
+    held_out = tmp_path / "held_out"
+    held_out.mkdir()
+    for i in range(2):
+        (content / f"{i}.png").replace(held_out / f"{i}.png")
+    for key, value in {
+        "ADAIN_DEVICE": "cpu",
+        "ADAIN_MODEL__PRETRAINED_ENCODER": "false",
+        "ADAIN_PATHS__CONTENT_DIR": str(content),
+        "ADAIN_PATHS__STYLE_DIR": str(style),
+        "ADAIN_TRAIN__IMAGE_SIZE": "64",
+        "ADAIN_TRAIN__CROP_SIZE": "32",
+        "ADAIN_TRAIN__BATCH_SIZE": "1",
+        "ADAIN_TRAIN__NUM_WORKERS": "0",
+    }.items():
+        monkeypatch.setenv(key, value)
+    out = tmp_path / "abl"
+    main(
+        [
+            "--style-weights", "1",
+            "--alphas", "1",
+            "--iterations", "1",
+            "--eval-images", "2",
+            "--eval-size", "32",
+            "--output-dir", str(out),
+            "--eval-content-dir", str(held_out),
+        ]
+    )  # fmt: skip
+    assert (out / "ablation.csv").is_file()
+    assert "overlap the training set" in caplog.text

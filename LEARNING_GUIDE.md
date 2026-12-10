@@ -281,7 +281,9 @@ Details worth tracing:
 - **`network_factory` and `with_overrides` instead of globals.** Tests inject a tiny random-weight network and temp directories; the ablation creates per-run settings without mutating the frozen config; and `with_overrides` re-validates, so `crop_size > image_size` is rejected even when set from the CLI.
 - **Same seed for every ablation run.** All decoders start from identical weights and see the same data order, so a difference in the table comes from `style_weight`, not from luck.
 
-Verification state after Step 4 (code): `uv run pytest` → 117 passed (26 new). `ruff check`, `ruff format --check` and `mypy --strict` are clean. Real training run and ablation numbers: pending.
+**Running it for real (Kaggle).** `notebooks/kaggle_train.ipynb` plus `docs/kaggle_training.md` turn the full run into one *Save & Run All* on a free Kaggle GPU, with COCO and WikiArt attached as Kaggle datasets so nothing large crosses your own connection. The notebook clones the private repo with a read-only fine-grained token from Kaggle Secrets (the token never appears in a cell, an output or the git remote: the clone runs with captured output, the variable is deleted and the remote URL is reset), installs the package with `--no-deps` so Kaggle's CUDA build of torch is kept, then calls the same `adain-train --resume` and `adain-ablate` entry points the tests cover. That last point matters: the notebook contains no training logic of its own, so what runs on the GPU is exactly what CI verified. The ablation evaluates on COCO **val2017** via the new `--eval-content-dir` flag, and `adain-ablate` logs a warning whenever evaluation images overlap the training folders. `tests/test_notebook.py` parses every code cell and checks that no outputs or tokens are committed.
+
+Verification state after Step 4 (code): `uv run pytest` → 121 passed (30 new). `ruff check`, `ruff format --check` and `mypy --strict` are clean. Real training run and ablation numbers: pending.
 
 ### d) Interview questions
 

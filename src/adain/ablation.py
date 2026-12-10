@@ -144,6 +144,12 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--eval-images", type=int, default=8)
     parser.add_argument("--eval-size", type=int, default=256)
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument(
+        "--eval-content-dir", type=Path, help="Held-out content images (default: training set)."
+    )
+    parser.add_argument(
+        "--eval-style-dir", type=Path, help="Held-out style images (default: training set)."
+    )
     return parser.parse_args(argv)
 
 
@@ -153,8 +159,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     settings = get_settings()
     output_dir = args.output_dir or settings.paths.artifact_dir / "ablation"
-    content = load_batch(settings.paths.content_dir, args.eval_images, args.eval_size)
-    style = load_batch(settings.paths.style_dir, args.eval_images, args.eval_size)
+    content_dir = args.eval_content_dir or settings.paths.content_dir
+    style_dir = args.eval_style_dir or settings.paths.style_dir
+    if content_dir == settings.paths.content_dir or style_dir == settings.paths.style_dir:
+        logger.warning("evaluation images overlap the training set; distances are optimistic")
+    content = load_batch(content_dir, args.eval_images, args.eval_size)
+    style = load_batch(style_dir, args.eval_images, args.eval_size)
     count = min(len(content), len(style))
     rows = style_weight_sweep(
         settings,
