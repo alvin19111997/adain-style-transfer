@@ -10,7 +10,9 @@ from adain.dataset import (
     ImageFolderDataset,
     InfiniteSampler,
     build_loader,
+    link_sample,
     list_images,
+    overlapping_images,
     train_transform,
 )
 
@@ -85,3 +87,41 @@ def test_build_loader_cycles_beyond_dataset_size(image_dir: Path) -> None:
     batches = list(islice(iter(build_loader(image_dir, config)), 4))
     assert len(batches) == 4
     assert all(b.shape == (2, 3, 32, 32) for b in batches)
+
+
+@pytest.fixture
+def many_images(tmp_path: Path) -> Path:
+    source = tmp_path / "source"
+    (source / "sub").mkdir(parents=True)
+    for i in range(10):
+        folder = source / "sub" if i % 2 else source
+        Image.new("RGB", (8, 8), (i * 20, 0, 0)).save(folder / f"img{i}.jpg")
+    return source
+
+
+def test_link_sample_is_seeded_and_rerunnable(many_images: Path, tmp_path: Path) -> None:
+    first = link_sample(many_images, tmp_path / "a", 4, seed=42)
+    again = link_sample(many_images, tmp_path / "a", 4, seed=42)
+    other = link_sample(many_images, tmp_path / "b", 4, seed=42)
+    assert first == again == other
+    links = sorted((tmp_path / "a").iterdir())
+    assert [p.name for p in links] == ["0.jpg", "1.jpg", "2.jpg", "3.jpg"]
+    assert {p.resolve() for p in links} == set(first)
+
+
+def test_link_sample_excludes_held_out_images(many_images: Path, tmp_path: Path) -> None:
+    train = link_sample(many_images, tmp_path / "train", 7, seed=0)
+    held_out = link_sample(many_images, tmp_path / "eval", 3, seed=0, exclude=train)
+    assert not set(train) & set(held_out)
+    assert not overlapping_images(tmp_path / "train", tmp_path / "eval")
+    assert len(overlapping_images(tmp_path / "train", many_images)) == 7
+
+
+def test_link_sample_errors(many_images: Path, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="positive"):
+        link_sample(many_images, tmp_path / "x", 0, seed=0)
+    with pytest.raises(ValueError, match="only 10"):
+        link_sample(many_images, tmp_path / "x", 11, seed=0)
+    link_sample(many_images, tmp_path / "y", 2, seed=1)
+    with pytest.raises(FileExistsError, match="different image"):
+        link_sample(many_images, tmp_path / "y", 2, seed=2)

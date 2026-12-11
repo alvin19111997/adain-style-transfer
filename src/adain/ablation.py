@@ -13,7 +13,7 @@ import torch
 from torch import Tensor
 
 from adain.config import Settings, get_settings
-from adain.dataset import load_batch
+from adain.dataset import load_batch, overlapping_images
 from adain.losses import content_loss, style_loss
 from adain.network import StyleTransferNet
 from adain.train import NetworkFactory, run_training, with_overrides
@@ -161,8 +161,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     output_dir = args.output_dir or settings.paths.artifact_dir / "ablation"
     content_dir = args.eval_content_dir or settings.paths.content_dir
     style_dir = args.eval_style_dir or settings.paths.style_dir
-    if content_dir == settings.paths.content_dir or style_dir == settings.paths.style_dir:
-        logger.warning("evaluation images overlap the training set; distances are optimistic")
+    for kind, eval_dir, train_dir in (
+        ("content", content_dir, settings.paths.content_dir),
+        ("style", style_dir, settings.paths.style_dir),
+    ):
+        if shared := overlapping_images(eval_dir, train_dir):
+            logger.warning(
+                "%d evaluation %s images overlap the training set; distances are optimistic",
+                len(shared),
+                kind,
+            )
     content = load_batch(content_dir, args.eval_images, args.eval_size)
     style = load_batch(style_dir, args.eval_images, args.eval_size)
     count = min(len(content), len(style))

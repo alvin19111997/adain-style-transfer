@@ -448,3 +448,73 @@ Verification state after Step 6: `uv run pytest` → 172 passed (36 new). `ruff 
 *Model answer:* Async helps when a request spends its time waiting on I/O. Inference spends its time on the CPU. Inside an `async def`, a 500 ms model call blocks the event loop, so every other request, including health checks, waits behind it. A plain `def` endpoint runs in a worker thread, and ONNX Runtime releases the GIL during computation, so several requests can make progress on multiple cores while the loop stays responsive. You still need to bound concurrency, because the threadpool is large and each inference uses real memory; that's the semaphore. To scale beyond one machine you add replicas behind a load balancer, or move to a dedicated inference server with dynamic batching.
 
 ---
+
+## Step 4 (fix) — Held-Out Style Split and the Kaggle Import Bug
+
+### a) What we built and why it matters in production
+
+The first full Kaggle run (Version 2) trained the decoder for 21,190 iterations and finished all
+four ablation runs, then failed on the alpha-grid cell with `No module named 'adain'`, so
+`adain_results.zip` was never written. The ablation also logged that its evaluation images
+overlapped the training set: the notebook passed held-out content (`val2017`) but no
+held-out style folder, so the style distances were measured on paintings the decoder had
+trained on. Both are classic production failures: a pipeline that dies in its last stage after
+five hours of compute, and an evaluation that silently leaks training data and reports
+optimistic numbers.
+
+The fix adds `link_sample` and `overlapping_images` to `adain.dataset`, makes the ablation's
+leak check compare real files instead of folder names, gives the notebook a held-out WikiArt
+split, makes the kernel import the package it just installed, and lets a rerun reuse the trained
+decoder from an earlier version's output.
+
+### b) End-to-end data flow
+
+1. Cell 3 sets the dataset roots, the sample sizes (10,167 content, 8,476 style, 8 held-out) and
+   points `ADAIN_PATHS__CONTENT_DIR` / `ADAIN_PATHS__STYLE_DIR` at `/tmp/adain_split/...`.
+2. Cell 5 runs `pip install -e` in a subprocess, then `sys.path.insert(0, REPO_DIR / "src")`.
+   An editable install registers its import hook through a `.pth` file, and `.pth` files are
+   read only when the interpreter starts, so the already-running Jupyter kernel never saw it.
+   The `!adain-train` and `!adain-ablate` commands worked because each starts a new process.
+3. Cell 6 calls `link_sample(source, destination, count, seed=42)`: `list_images` lists the
+   candidates in sorted order, `random.Random(seed).sample` picks `count` of them, and each is
+   symlinked as `<index><suffix>`. The held-out style call passes `exclude=train_style`, so its
+   candidates never include a training painting. `overlapping_images` (a set intersection of
+   resolved paths) asserts the split is disjoint before any GPU time is spent.
+4. If an earlier version's output is attached, cell 6 copies its `checkpoints/` folder into
+   `/kaggle/working`; `adain-train --resume` then loads the 21,190-iteration checkpoint, the
+   loop condition `iteration < max_iterations` is already false, and only
+   `decoder_final.pth` is re-exported.
+5. `adain-ablate --eval-content-dir val2017 --eval-style-dir /tmp/adain_split/eval_style`
+   trains one decoder per style weight and evaluates every alpha on held-out pairs.
+   `ablation.main` now calls `overlapping_images(eval_dir, train_dir)` for content and style and
+   warns with the number of shared images.
+6. The alpha-grid cell loads `decoder_final.pth` with `weights_only=True`, stylises held-out
+   content with held-out style, and the last cell zips everything.
+
+### c) Why these choices
+
+- **Symlinked samples over copies or file lists:** zero extra disk on Kaggle's 20 GB working
+  volume, any tool that takes a folder (`list_images`, the CLI) works unchanged, and the
+  `<index><suffix>` names make a rerun idempotent and detectably wrong if the seed changes.
+- **Seeded `random.Random` over `torch.randperm` or hashing:** stdlib, independent of the
+  global RNG state, and identical across machines for the same sorted candidate list.
+- **Comparing resolved paths over comparing folder names:** the old check missed a leak through
+  a symlink folder and flagged a false leak when two folders were disjoint. Resolving symlinks
+  answers the real question: is the same file in both sets.
+- **`sys.path.insert` over restarting the kernel or `site.addsitedir`:** a committed Kaggle run
+  cannot restart its kernel mid-run, and `src/` is exactly where the editable install points.
+- **Reusing checkpoints over retraining:** the trained weights do not depend on the evaluation
+  split, so only the 1.5-hour ablation needs to run again, not the 3.8-hour training.
+
+### d) Interview questions
+
+**Q1. "Your evaluation set shares images with your training set. What goes wrong and how do you detect it?"**
+*Model answer:* Metrics become optimistic because the model is scored on data it has fitted, so you can no longer compare configurations honestly or predict real-world quality. Detect it by intersecting stable identities (resolved paths, content hashes, or record IDs), not folder names, and fail or warn loudly before training starts. For near-duplicates, compare perceptual hashes or embeddings.
+
+**Q2. "Why did `!pip install -e .` work for shell commands but `import adain` fail in the same notebook?"**
+*Model answer:* `pip` ran in a subprocess and installed a `.pth` import hook into site-packages. `.pth` files are processed by `site` only at interpreter start-up, so the running kernel's `sys.path` was unchanged, while each `!adain-*` command started a fresh interpreter that read the hook. Fix: add the source root to `sys.path`, call `importlib.invalidate_caches()`, or restart the kernel.
+
+**Q3. "A five-hour GPU job fails in its last cell. How do you design pipelines so that costs little?"**
+*Model answer:* Checkpoint on a fixed interval and at the end, write each stage's outputs to durable storage as soon as they exist, make every stage resumable and idempotent (here: `--resume`, seeded symlink splits, reusing an earlier run's checkpoints), and run the cheap, failure-prone stages (imports, paths, splits) first so they fail in seconds, not hours.
+
+---

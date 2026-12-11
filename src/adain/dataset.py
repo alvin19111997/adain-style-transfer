@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterator
+import random
+from collections.abc import Callable, Collection, Iterator
 from pathlib import Path
 from typing import Final
 
@@ -38,6 +39,50 @@ def list_images(root: Path) -> list[Path]:
     if not paths:
         raise FileNotFoundError(f"no images with extensions {sorted(IMAGE_EXTENSIONS)} in {root}")
     return paths
+
+
+def link_sample(
+    source: Path,
+    destination: Path,
+    count: int,
+    *,
+    seed: int,
+    exclude: Collection[Path] = (),
+) -> list[Path]:
+    """Symlink a seeded random sample of the images under ``source`` into ``destination``.
+
+    Links are named ``<index><suffix>`` in sample order, so a rerun with the same arguments
+    recreates the same folder. Images whose resolved path is in ``exclude`` are never
+    sampled, which keeps a held-out split disjoint from a training split.
+
+    Returns:
+        Resolved paths of the sampled source images, in sample order.
+
+    Raises:
+        ValueError: If ``count`` is not positive or exceeds the number of candidates.
+        FileExistsError: If ``destination`` holds a link to a different image.
+    """
+    if count < 1:
+        raise ValueError("count must be positive")
+    excluded = {path.resolve() for path in exclude}
+    candidates = [p for p in list_images(source) if p.resolve() not in excluded]
+    if count > len(candidates):
+        raise ValueError(f"requested {count} images but only {len(candidates)} are available")
+    sample = [p.resolve() for p in random.Random(seed).sample(candidates, count)]
+    destination.mkdir(parents=True, exist_ok=True)
+    for index, target in enumerate(sample):
+        link = destination / f"{index}{target.suffix}"
+        if link.is_symlink() or link.exists():
+            if link.resolve() != target:
+                raise FileExistsError(f"{link} already points to a different image")
+            continue
+        link.symlink_to(target)
+    return sample
+
+
+def overlapping_images(first: Path, second: Path) -> set[Path]:
+    """Return resolved image paths found under both ``first`` and ``second``."""
+    return {p.resolve() for p in list_images(first)} & {p.resolve() for p in list_images(second)}
 
 
 def train_transform(image_size: int, crop_size: int) -> Transform:

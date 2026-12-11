@@ -33,6 +33,8 @@ def test_notebook_runs_the_package_entry_points(code_cells: list[str]) -> None:
     assert "!adain-train --max-iterations {TRAIN_ITERATIONS} --resume" in joined
     assert "!adain-ablate {ablate_args}" in joined
     assert "--eval-content-dir" in joined
+    assert "--eval-style-dir" in joined
+    assert 'sys.path.insert(0, str(REPO_DIR / "src"))' in joined
     assert "adain_results.zip" in joined
 
 
@@ -42,3 +44,17 @@ def test_notebook_has_no_outputs_or_embedded_secrets() -> None:
     text = NOTEBOOK.read_text(encoding="utf-8")
     assert "ghp_" not in text
     assert "github_pat_" not in text
+
+
+def test_package_imports_follow_the_install_cell(code_cells: list[str]) -> None:
+    install = next(i for i, src in enumerate(code_cells) if "pip install" in src)
+    importing = [i for i, src in enumerate(code_cells) if "from adain" in src]
+    assert importing
+    assert min(importing) > install
+    assert "sys.path.insert" in code_cells[install]
+
+
+def test_held_out_style_split_excludes_training_images(code_cells: list[str]) -> None:
+    joined = "\n".join(code_cells)
+    assert "exclude=train_style" in joined
+    assert "overlapping_images" in joined
