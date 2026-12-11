@@ -155,3 +155,25 @@ def test_openapi_documents_endpoint(client: TestClient) -> None:
     schema = client.get("/openapi.json").json()
     assert "/api/stylize" in schema["paths"]
     assert "/health" in schema["paths"]
+
+
+def test_example_images_are_served(client: TestClient) -> None:
+    for name in ("dog.jpg", "starry_night.jpg"):
+        response = client.get(f"/examples/{name}")
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "image/jpeg"
+        assert response.content[:3] == b"\xff\xd8\xff"
+        assert "max-age" in response.headers["cache-control"]
+
+
+def test_unknown_example_is_not_found(client: TestClient) -> None:
+    for name in ("missing.jpg", "..%2Findex.html", "index.html"):
+        response = client.get(f"/examples/{name}")
+        assert response.status_code == 404
+    assert client.get("/examples/missing.jpg").json()["code"] == "not_found"
+
+
+def test_ui_offers_the_example(client: TestClient) -> None:
+    html = client.get("/").text
+    assert 'id="example"' in html
+    assert 'fetch("examples/" + name)' in html

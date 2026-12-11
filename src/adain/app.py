@@ -28,6 +28,7 @@ from adain.schemas import (
 logger = logging.getLogger(__name__)
 
 ResponseFormat = Literal["png", "json"]
+EXAMPLE_IMAGES: tuple[str, ...] = ("dog.jpg", "starry_night.jpg")
 
 
 class ServiceError(Exception):
@@ -98,7 +99,9 @@ def create_app(settings: Settings | None = None, engine: StylizerEngine | None =
     )
     app.state.engine = engine
     app.state.slots = threading.BoundedSemaphore(settings.inference.max_concurrency)
-    index_html = files("adain").joinpath("static/index.html").read_text(encoding="utf-8")
+    static = files("adain").joinpath("static")
+    index_html = static.joinpath("index.html").read_text(encoding="utf-8")
+    examples = {name: static.joinpath("examples", name).read_bytes() for name in EXAMPLE_IMAGES}
 
     @app.exception_handler(ServiceError)
     async def _service_error(_: Request, exc: ServiceError) -> JSONResponse:
@@ -108,6 +111,16 @@ def create_app(settings: Settings | None = None, engine: StylizerEngine | None =
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     def index() -> HTMLResponse:
         return HTMLResponse(index_html)
+
+    @app.get("/examples/{name}", include_in_schema=False)
+    def example(name: str) -> Response:
+        if name not in examples:
+            raise ServiceError(404, "not_found", f"unknown example image: {name}")
+        return Response(
+            examples[name],
+            media_type="image/jpeg",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
 
     @app.get("/health")
     def health(request: Request) -> HealthResponse:
