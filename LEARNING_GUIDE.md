@@ -518,3 +518,79 @@ decoder from an earlier version's output.
 *Model answer:* Checkpoint on a fixed interval and at the end, write each stage's outputs to durable storage as soon as they exist, make every stage resumable and idempotent (here: `--resume`, seeded symlink splits, reusing an earlier run's checkpoints), and run the cheap, failure-prone stages (imports, paths, splits) first so they fail in seconds, not hours.
 
 ---
+
+## Step 4 (results) — What the Training Run and the Ablation Showed
+
+### a) What we built and why it matters in production
+
+Kaggle Version 2 trained the decoder; Version 3 reused it and reran the ablation on held-out
+images, producing `adain_results.zip`. The numbers and images now live in `docs/results/` and
+the README. In production this is the evidence step: a model is only as credible as the
+evaluation behind it, and an interviewer will ask what you measured, on what data, and what
+you would change.
+
+### b) End-to-end data flow
+
+1. `adain-train` logged one row per 200 iterations to `checkpoints/metrics.jsonl` (loss,
+   content and style loss, gradient norm, learning rate, it/s, skipped fp16 steps). Cell 9
+   plots it as `loss_curves.png` on a log scale.
+2. Averaged over the first and last 2,000 iterations: total loss 20.6 → 9.7, content loss
+   10.0 → 5.5, style loss 2.1 → 0.84. No fp16 step was skipped by the `GradScaler`. Each logged
+   value is a single batch of 4, so the curve is noisy; a moving average or a fixed validation
+   batch would give a cleaner signal.
+3. `adain-ablate` trained four decoders (style weight 1, 5, 10, 20) for 2,000 iterations each,
+   then `alpha_sweep` scored 8 held-out pairs at five alphas through `evaluate`, which clamps
+   outputs to `[0, 1]` exactly as the API does. `write_csv` and `format_markdown` wrote
+   `ablation.csv` and `ablation.md`.
+4. At alpha 1, style distance was 2.53 / 2.08 / 2.25 / 2.32 for weights 1 / 5 / 10 / 20, while
+   content distance rose steadily from 10.0 to 21.7. Within each decoder, lowering alpha
+   moves style distance up smoothly (for weight 5: 2.08 → 4.72 from alpha 1 to 0), which is
+   the slider working as designed.
+5. The alpha grid stylises 4 held-out photos with 4 held-out paintings at alphas 0.25–1.0.
+
+### c) Why these choices
+
+- **Held-out style images over training paintings:** the first ablation, scored on training
+  paintings, gave lower (better-looking) style distances, for example 2.40 instead of 2.53 for
+  weight 1. It also ranked the settings the other way round: on training paintings weight 20
+  looked best (2.03), on held-out paintings weight 5 is best (2.08) and 20 is worse (2.32).
+  The leak did not only inflate the numbers, it would have picked the wrong setting.
+- **Style weight 5 for the main run:** it gives the lowest held-out style distance at a
+  content cost well below weights 10 and 20. It also matches the reference course.
+- **Perceptual distances over pixel metrics:** style transfer has no ground-truth output, so
+  PSNR or SSIM against the photo would reward doing nothing. Distances in VGG feature space
+  measure what the losses optimise, though they still need human judgement on the images.
+- **Short ablation runs over full runs per setting:** four full runs would cost 15 GPU hours;
+  2,000 iterations from a shared seed is enough to rank settings, with the caveat that rankings
+  can shift with longer training.
+
+### d) Interview questions
+
+**Q1. "There is no ground-truth output in style transfer. How did you evaluate the model?"**
+*Model answer:* Two complementary ways. Quantitatively, perceptual distances in the frozen
+VGG-19 feature space: content distance as the `relu4_1` MSE between output and photo features,
+style distance as the mean/std mismatch across four layers against the painting, both on
+held-out photos and paintings the decoder never trained on. They let me compare settings and
+show the alpha trade-off is monotone. Qualitatively, a fixed grid of held-out pairs at several
+alphas, because the metric is the training objective and can be gamed. In a product I would add
+a small human preference study and latency/size budgets, since users judge the picture, not the
+loss.
+
+**Q2. "Your loss curve is very noisy. Is training unstable?"**
+*Model answer:* Not necessarily. Each point is the loss of a single batch of 4 random
+photo/painting pairs, and pairs differ a lot in difficulty, so per-batch loss has high
+variance. The trend is clear when averaged: total loss halves between the first and last 2k
+iterations, the gradient scaler never skipped a step and the gradient norm fell. To make it
+readable I would log an exponential moving average and evaluate a fixed validation batch every
+N steps. Real instability looks different: NaNs, skipped fp16 steps, exploding gradient norms
+or a loss that trends upward.
+
+**Q3. "Why does a higher style weight not give a lower style distance?"**
+*Model answer:* Because the distance is measured on unseen paintings. Raising the weight from
+1 to 5 makes the decoder match style statistics more closely, and that carries over to new
+paintings. Past 5 it keeps losing content (distance 16.6 → 21.7) without gaining style on
+held-out paintings, while on the training paintings weight 20 scored best: a sign that the
+extra style pressure fits the training styles rather than style in general. Each run was only
+2,000 iterations on 8 pairs, so the optimum could move with longer training, but the decision
+rule is right: choose on held-out data and look at the trade-off curve, not one number.
+
