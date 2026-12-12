@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Brushstroke · Turn any photo into a painting</title>
+<meta name="description" content="Turn any photo into a painting, right in your browser. Neural style transfer (AdaIN) running on your own device with ONNX Runtime Web.">
+<meta name="theme-color" content="#0e0c12">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2333c3b4'/%3E%3Cstop offset='.5' stop-color='%23f4b740'/%3E%3Cstop offset='1' stop-color='%23e2487b'/%3E%3C/linearGradient%3E%3C/defs%3E%3Ccircle cx='16' cy='16' r='14' fill='url(%23g)'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #0e0c12; --bg-2: #15121b; --panel: rgba(255, 255, 255, 0.04); --panel-solid: #1a1622;
+    --ink: #f4efe6; --muted: #a59eb0; --faint: #6f6879; --line: rgba(255, 255, 255, 0.09);
+    --teal: #33c3b4; --gold: #f4b740; --rose: #e2487b; --error: #ff7d72; --ok: #4fd18b;
+    --brush: linear-gradient(90deg, var(--teal), var(--gold) 55%, var(--rose));
+    --radius: 20px;
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
+    --sans: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--bg); }
+  body {
+    margin: 0; min-height: 100vh; color: var(--ink); font: 16px/1.55 var(--sans);
+    background:
+      radial-gradient(900px 520px at 8% -8%, rgba(51, 195, 180, 0.16), transparent 60%),
+      radial-gradient(800px 520px at 96% 4%, rgba(226, 72, 123, 0.16), transparent 60%),
+      radial-gradient(700px 600px at 50% 110%, rgba(244, 183, 64, 0.10), transparent 60%),
+      var(--bg);
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 0 22px; }
+
+  nav { display: flex; align-items: center; gap: 12px; padding: 22px 0 0; }
+  .mark { width: 30px; height: 30px; border-radius: 50%; background: conic-gradient(from 200deg, var(--teal), var(--gold), var(--rose), var(--teal)); box-shadow: 0 0 24px rgba(244, 183, 64, 0.35); }
+  .brand { font-weight: 700; letter-spacing: 0.01em; }
+  .brand span { color: var(--muted); font-weight: 500; }
+  .status {
+    margin-left: auto; display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px;
+    border: 1px solid var(--line); border-radius: 999px; background: var(--panel);
+    font-size: 0.8125rem; color: var(--muted); backdrop-filter: blur(8px);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 0 0 rgba(79, 209, 139, 0.6); animation: pulse 2.4s infinite; }
+  .dot.bad { background: var(--error); }
+  @keyframes pulse { 70% { box-shadow: 0 0 0 8px rgba(79, 209, 139, 0); } 100% { box-shadow: 0 0 0 0 rgba(79, 209, 139, 0); } }
+
+  .hero { padding: 54px 0 34px; max-width: 760px; }
+  .eyebrow { display: inline-block; font-size: 0.75rem; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase; color: var(--gold); margin-bottom: 14px; }
+  h1 { font-family: var(--serif); font-weight: 600; font-size: clamp(2.3rem, 5.6vw, 4.1rem); line-height: 1.03; letter-spacing: -0.02em; margin: 0 0 16px; }
+  h1 em { white-space: nowrap; font-style: italic; background: var(--brush); -webkit-background-clip: text; background-clip: text; color: transparent; padding-right: 0.06em; }
+  .lede { color: var(--muted); font-size: 1.075rem; margin: 0; max-width: 600px; }
+
+  .studio { display: grid; grid-template-columns: minmax(0, 380px) minmax(0, 1fr); gap: 22px; padding-bottom: 28px; align-items: start; }
+  @media (max-width: 880px) { .studio { grid-template-columns: minmax(0, 1fr); } .hero { padding-top: 36px; } }
+  @media (max-width: 520px) { .brand span { display: none; } .canvas { min-height: 300px; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); backdrop-filter: blur(14px); }
+  .controls { padding: 18px; display: flex; flex-direction: column; gap: 18px; }
+
+  .pair { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 8px; }
+  .plus { font-family: var(--serif); font-size: 1.6rem; color: var(--faint); line-height: 1; }
+  .slot-label { display: flex; align-items: center; gap: 6px; font-size: 0.75rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin-bottom: 8px; }
+  .num { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; font-size: 0.6875rem; color: var(--bg); background: var(--teal); }
+  .slot.style .num { background: var(--rose); }
+  .drop {
+    position: relative; display: grid; place-items: center; aspect-ratio: 3 / 4; border-radius: 14px; overflow: hidden; cursor: pointer;
+    border: 1.5px dashed rgba(255, 255, 255, 0.18); background: rgba(255, 255, 255, 0.025);
+    color: var(--muted); text-align: center; font-size: 0.8125rem; padding: 10px;
+    transition: border-color 0.2s, transform 0.2s, box-shadow 0.2s;
+  }
+  .drop:hover { border-color: rgba(255, 255, 255, 0.35); transform: translateY(-2px); }
+  .drop:focus-within, .drop.over { border-color: var(--gold); box-shadow: 0 0 0 4px rgba(244, 183, 64, 0.18); }
+  .drop svg { width: 28px; height: 28px; margin-bottom: 6px; opacity: 0.8; }
+  .drop .hint { display: flex; flex-direction: column; align-items: center; }
+  .drop img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  .drop.filled { border-style: solid; border-color: transparent; }
+  .drop.filled .hint { visibility: hidden; }
+  .drop.filled::after { content: "Change"; position: absolute; bottom: 8px; left: 50%; transform: translateX(-50%); padding: 3px 10px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; color: var(--ink); background: rgba(14, 12, 18, 0.7); backdrop-filter: blur(6px); opacity: 0; transition: opacity 0.2s; }
+  .drop.filled:hover::after, .drop.filled:focus-within::after { opacity: 1; }
+  .drop input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+
+  .field-label { display: flex; justify-content: space-between; align-items: baseline; font-weight: 600; font-size: 0.9375rem; margin-bottom: 10px; }
+  .field-label output { font-variant-numeric: tabular-nums; font-size: 0.875rem; color: var(--gold); font-weight: 700; }
+  input[type=range] { -webkit-appearance: none; appearance: none; width: 100%; height: 26px; background: transparent; cursor: pointer; margin: 0; }
+  input[type=range]::-webkit-slider-runnable-track { height: 8px; border-radius: 999px; background: var(--brush); }
+  input[type=range]::-moz-range-track { height: 8px; border-radius: 999px; background: var(--brush); }
+  input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 22px; height: 22px; margin-top: -7px; border-radius: 50%; background: var(--ink); border: 3px solid var(--bg); box-shadow: 0 0 0 2px var(--gold), 0 4px 14px rgba(0, 0, 0, 0.5); }
+  input[type=range]::-moz-range-thumb { width: 16px; height: 16px; border-radius: 50%; background: var(--ink); border: 3px solid var(--bg); box-shadow: 0 0 0 2px var(--gold); }
+  input[type=range]:focus-visible { outline: none; }
+  input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 2px var(--gold), 0 0 0 7px rgba(244, 183, 64, 0.3); }
+  .ends { display: flex; justify-content: space-between; font-size: 0.75rem; color: var(--faint); margin-top: 4px; }
+
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 0.9375rem; }
+  .switch { position: relative; width: 44px; height: 26px; flex: none; }
+  .switch input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; z-index: 1; }
+  .switch span { position: absolute; inset: 0; border-radius: 999px; background: rgba(255, 255, 255, 0.12); transition: background 0.2s; }
+  .switch span::after { content: ""; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: var(--ink); transition: transform 0.2s; }
+  .switch input:checked + span { background: var(--teal); }
+  .switch input:checked + span::after { transform: translateX(18px); }
+  .switch input:focus-visible + span { box-shadow: 0 0 0 3px rgba(51, 195, 180, 0.4); }
+
+  .segmented { display: inline-flex; padding: 3px; border-radius: 12px; background: rgba(255, 255, 255, 0.06); border: 1px solid var(--line); }
+  .segmented label { position: relative; }
+  .segmented input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+  .segmented span { display: block; padding: 5px 10px; border-radius: 9px; font-size: 0.8125rem; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; transition: background 0.15s, color 0.15s; }
+  .segmented input:checked + span { background: var(--ink); color: var(--bg); }
+  .segmented input:focus-visible + span { box-shadow: 0 0 0 2px var(--gold); }
+
+  .stage { padding: 14px; display: flex; flex-direction: column; gap: 12px; position: relative; }
+  .stage::before { content: ""; position: absolute; inset: -1px; border-radius: var(--radius); padding: 1px; background: var(--brush); opacity: 0.35;
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude; pointer-events: none; }
+  .canvas { position: relative; display: grid; place-items: center; min-height: 440px; border-radius: 14px; overflow: hidden; background: rgba(0, 0, 0, 0.35); }
+  .frame { position: relative; line-height: 0; max-width: 100%; }
+  .frame > img { display: block; max-width: 100%; max-height: 72vh; border-radius: 10px; }
+  .before { position: absolute; inset: 0; border-radius: 10px; overflow: hidden; clip-path: inset(0 calc(100% - var(--pos, 50%)) 0 0); }
+  .before img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .divider { position: absolute; top: 0; bottom: 0; left: var(--pos, 50%); width: 2px; margin-left: -1px; background: var(--ink); box-shadow: 0 0 12px rgba(0, 0, 0, 0.6); pointer-events: none; }
+  .divider::after { content: "⟷"; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; line-height: 1; font-size: 1rem; color: var(--bg); background: var(--ink); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5); }
+  .compare { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: ew-resize; margin: 0; }
+  .tag { position: absolute; top: 10px; padding: 3px 10px; line-height: 1.5; border-radius: 999px; font-size: 0.6875rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; background: rgba(14, 12, 18, 0.72); backdrop-filter: blur(6px); pointer-events: none; }
+  .tag.left { left: 10px; } .tag.right { right: 10px; }
+  .frame:not(.has-before) .before, .frame:not(.has-before) .divider, .frame:not(.has-before) .compare, .frame:not(.has-before) .tag { display: none; }
+
+  .placeholder { text-align: center; color: var(--muted); padding: 30px; max-width: 400px; }
+  .easel { display: flex; justify-content: center; gap: 10px; margin-bottom: 18px; }
+  .easel i { width: 54px; height: 70px; border-radius: 10px; display: block; transform: rotate(var(--r)); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45); }
+  .easel i:nth-child(1) { --r: -8deg; background: linear-gradient(160deg, #3b5b7a, #9fc0d8 60%, #e8d9b8); }
+  .easel i:nth-child(2) { --r: 0deg; background: radial-gradient(circle at 70% 25%, #f6d35b 0 10%, transparent 11%), conic-gradient(from 90deg at 40% 55%, #183a8c, #3466c9, #0f2257, #5b86d9, #183a8c); }
+  .easel i:nth-child(3) { --r: 8deg; background: linear-gradient(200deg, #e2487b, #f4b740 55%, #33c3b4); }
+  .try { white-space: nowrap; display: inline-flex; align-items: center; gap: 10px; margin-top: 18px; padding: 8px 16px 8px 8px; border-radius: 999px; border: 1px solid var(--line); background: rgba(255, 255, 255, 0.06); color: var(--ink); font: 600 0.9375rem var(--sans); cursor: pointer; transition: background 0.2s, transform 0.2s, border-color 0.2s; }
+  .try:hover { background: rgba(255, 255, 255, 0.1); border-color: rgba(244, 183, 64, 0.5); transform: translateY(-1px); }
+  .try:focus-visible { outline: 2px solid var(--gold); outline-offset: 3px; }
+  .try:disabled { opacity: 0.6; cursor: progress; }
+  .thumbs { display: inline-flex; }
+  .thumbs img { width: 30px; height: 30px; border-radius: 50%; object-fit: cover; border: 2px solid var(--bg); }
+  .thumbs img + img { margin-left: -10px; }
+  .inline-try { background: none; border: 0; padding: 0; font: inherit; font-size: 0.8125rem; color: var(--gold); cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+  .inline-try:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; border-radius: 4px; }
+  .muted-line { font-size: 0.8125rem; color: var(--faint); margin-top: -6px; }
+  .placeholder strong { display: block; color: var(--ink); font-family: var(--serif); font-size: 1.35rem; font-weight: 600; margin-bottom: 4px; }
+
+  .canvas.busy .frame > img, .canvas.busy .before { filter: saturate(0.6) blur(1px); opacity: 0.6; transition: opacity 0.2s, filter 0.2s; }
+  .painting { position: absolute; display: none; align-items: center; gap: 10px; padding: 9px 16px; border-radius: 999px; font-weight: 600; font-size: 0.875rem; background: rgba(14, 12, 18, 0.8); backdrop-filter: blur(8px); border: 1px solid var(--line); }
+  .canvas.busy .painting { display: inline-flex; }
+  .spinner { width: 16px; height: 16px; border-radius: 50%; background: conic-gradient(var(--teal), var(--gold), var(--rose), transparent 80%); -webkit-mask: radial-gradient(circle 5px, transparent 98%, #000); mask: radial-gradient(circle 5px, transparent 98%, #000); animation: spin 0.9s linear infinite; }
+  @keyframes spin { to { transform: rotate(1turn); } }
+
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 999px; font-size: 0.8125rem; color: var(--muted); background: rgba(255, 255, 255, 0.05); border: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+  .chip:empty { display: none; }
+  a.button {
+    margin-left: auto; display: inline-flex; align-items: center; gap: 8px; text-decoration: none;
+    padding: 10px 18px; border-radius: 12px; font-weight: 700; font-size: 0.9375rem; color: #1b1206;
+    background: linear-gradient(135deg, #ffd47a, var(--gold) 50%, #ef8f4a); box-shadow: 0 8px 26px rgba(244, 183, 64, 0.3);
+    transition: transform 0.15s, box-shadow 0.15s;
+  }
+  a.button:hover { transform: translateY(-1px); box-shadow: 0 12px 32px rgba(244, 183, 64, 0.4); }
+  a.button:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+  a.button[aria-disabled=true] { opacity: 0.35; pointer-events: none; box-shadow: none; }
+  .error { color: var(--error); font-size: 0.9rem; min-height: 1.2em; }
+
+  footer { color: var(--faint); font-size: 0.8125rem; padding: 6px 0 36px; }
+  footer a { color: var(--muted); }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <div class="mark" aria-hidden="true"></div>
+    <div class="brand">Brushstroke <span>· neural style transfer (AdaIN)</span></div>
+    <div class="status" aria-live="polite"><span class="dot" id="dot"></span><span id="status">Loading model…</span></div>
+  </nav>
+
+  <header class="hero">
+    <span class="eyebrow">One photo · one painting · runs on your device</span>
+    <h1>Turn any photo into <em>a painting.</em></h1>
+    <p class="lede">Pick a photo and an artwork. The network keeps what is in your photo and repaints it with the artwork's colours and brushwork. It runs entirely in your browser: your pictures never leave your device.</p>
+  </header>
+
+  <main class="studio">
+    <section class="panel controls" aria-label="Inputs">
+      <div class="pair">
+        <div class="slot content">
+          <div class="slot-label"><span class="num">1</span>Your photo</div>
+          <label class="drop" id="content-drop">
+            <span class="hint">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.8"/><path d="m21 16-5-5-8 8"/></svg>
+              Drop or choose a photo
+            </span>
+            <input type="file" id="content" accept="image/jpeg,image/png,image/webp" aria-label="Content image">
+          </label>
+        </div>
+        <div class="plus" aria-hidden="true">+</div>
+        <div class="slot style">
+          <div class="slot-label"><span class="num">2</span>An artwork</div>
+          <label class="drop" id="style-drop">
+            <span class="hint">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18c1.2 0 1.8-.9 1.4-2l-.3-.8c-.5-1.2.4-2.4 1.6-2.4H17a4 4 0 0 0 4-4c0-4.4-4-8.8-9-8.8Z"/><circle cx="7.5" cy="11" r="1.2"/><circle cx="10.5" cy="7.5" r="1.2"/><circle cx="15" cy="8" r="1.2"/></svg>
+              Drop or choose an artwork
+            </span>
+            <input type="file" id="style" accept="image/jpeg,image/png,image/webp" aria-label="Style image">
+          </label>
+        </div>
+      </div>
+      <p class="muted-line">No photo handy? <button type="button" class="inline-try" id="example-inline">Try the example</button></p>
+
+      <div>
+        <label class="field-label" for="alpha">Style strength <output id="alpha-value" for="alpha">100%</output></label>
+        <input type="range" id="alpha" min="0" max="1" step="0.05" value="1">
+        <div class="ends" aria-hidden="true"><span>Photo</span><span>Painting</span></div>
+      </div>
+
+      <div class="row">
+        <label for="preserve">Keep my photo's colours</label>
+        <span class="switch"><input type="checkbox" id="preserve" role="switch"><span></span></span>
+      </div>
+
+      <div class="row">
+        <span id="size-label">Output size</span>
+        <div class="segmented" role="radiogroup" aria-labelledby="size-label">
+          <label><input type="radio" name="size" value="256"><span>256</span></label>
+          <label><input type="radio" name="size" value="384" checked><span>384</span></label>
+          <label><input type="radio" name="size" value="512"><span>512</span></label>
+          <label><input type="radio" name="size" value="768"><span>768</span></label>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel stage" aria-label="Result">
+      <div class="canvas" id="canvas">
+        <div class="placeholder" id="placeholder">
+          <div class="easel" aria-hidden="true"><i></i><i></i><i></i></div>
+          <strong>Your painting appears here</strong>
+          Add a photo and an artwork to start. Then drag across the result to compare it with the original.
+          <div><button type="button" class="try" id="example">
+            <span class="thumbs" aria-hidden="true"><img src="examples/dog.jpg" alt=""><img src="examples/starry_night.jpg" alt=""></span>
+            Try it: a dog meets Starry Night
+          </button></div>
+        </div>
+        <div class="frame" id="frame" hidden>
+          <img id="result" alt="Stylized result">
+          <div class="before"><img id="before" alt=""></div>
+          <div class="divider" aria-hidden="true"></div>
+          <span class="tag left" aria-hidden="true">Original</span>
+          <span class="tag right" aria-hidden="true">Painted</span>
+          <input class="compare" type="range" id="compare" min="0" max="100" value="50" aria-label="Compare original and painted">
+        </div>
+        <div class="painting" role="status"><span class="spinner" aria-hidden="true"></span>Painting…</div>
+      </div>
+      <div class="error" id="error" role="alert"></div>
+      <div class="bar">
+        <span class="chip" id="latency"></span>
+        <span class="chip" id="dims"></span>
+        <a class="button" id="download" download="stylized.png" aria-disabled="true" href="#">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 20h14"/></svg>
+          Download PNG
+        </a>
+      </div>
+    </section>
+  </main>
+
+  <footer>Brushstroke runs AdaIN: arbitrary style transfer with adaptive instance normalization (Huang &amp; Belongie, ICCV 2017). VGG-19 encoder, decoder trained on MS-COCO and WikiArt, running in your browser with ONNX Runtime Web. <a href="https://github.com/alvin19111997/adain-style-transfer">Source on GitHub</a>.</footer>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.wasm.min.js" integrity="sha384-tNxIwEqSlcdvKtUte98AsccPbDKM958LBXB/+3BLS42TTihXHKTWgdqPqXI/lot8" crossorigin="anonymous"></script>
+<script type="module">
+import { Stylizer } from "./brushstroke.js";
+
+const ORT_DIST = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/";
+const $ = (id) => document.getElementById(id);
+const bitmaps = { content: null, style: null };
+const urls = { content: null, result: null };
+let stylizer = null;
+let pending = false;
+let running = false;
+let timer = null;
+
+function setStatus(state, text) {
+  $("dot").className = "dot " + (state === "ok" ? "ok" : state === "bad" ? "bad" : "");
+  $("status").textContent = text;
+}
+
+async function loadModel() {
+  const ort = globalThis.ort;
+  if (!ort) throw new Error("ONNX Runtime Web did not load");
+  ort.env.wasm.wasmPaths = ORT_DIST;
+  ort.env.wasm.numThreads = globalThis.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
+  ort.env.wasm.proxy = true;
+  stylizer = await Stylizer.load(ort, "adain.onnx", (p) => setStatus("", `Loading model… ${Math.round(p * 100)}%`));
+  setStatus("ok", "Model ready · runs on your device");
+  schedule(0);
+}
+loadModel().catch((err) => {
+  setStatus("bad", "Model failed to load");
+  $("error").textContent = err.message;
+});
+
+async function setFile(kind, file) {
+  if (!file || !file.type.startsWith("image/")) return;
+  try {
+    const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
+    bitmaps[kind]?.close();
+    bitmaps[kind] = bitmap;
+  } catch {
+    $("error").textContent = "That file could not be read as an image.";
+    return;
+  }
+  const url = URL.createObjectURL(file);
+  const drop = $(kind + "-drop");
+  let img = drop.querySelector("img");
+  if (!img) { img = document.createElement("img"); img.alt = ""; drop.prepend(img); }
+  const previous = img.src;
+  img.src = url;
+  if (previous.startsWith("blob:") && previous !== urls.content) URL.revokeObjectURL(previous);
+  drop.classList.add("filled");
+  if (kind === "content") {
+    if (urls.content) URL.revokeObjectURL(urls.content);
+    urls.content = url;
+    $("before").src = url;
+  }
+  schedule(0);
+}
+
+function attach(kind) {
+  const input = $(kind), drop = $(kind + "-drop");
+  input.addEventListener("change", () => setFile(kind, input.files[0]));
+  ["dragenter", "dragover"].forEach((e) => drop.addEventListener(e, (ev) => { ev.preventDefault(); drop.classList.add("over"); }));
+  ["dragleave", "drop"].forEach((e) => drop.addEventListener(e, () => drop.classList.remove("over")));
+  drop.addEventListener("drop", (ev) => { ev.preventDefault(); setFile(kind, ev.dataTransfer.files[0]); });
+}
+attach("content");
+attach("style");
+
+async function loadExample() {
+  const buttons = [$("example"), $("example-inline")];
+  buttons.forEach((b) => { b.disabled = true; });
+  $("error").textContent = "";
+  try {
+    const [content, style] = await Promise.all(["dog.jpg", "starry_night.jpg"].map(async (name) => {
+      const response = await fetch("examples/" + name);
+      if (!response.ok) throw new Error("Could not load the example images");
+      const blob = await response.blob();
+      return new File([blob], name, { type: blob.type || "image/jpeg" });
+    }));
+    await setFile("content", content);
+    await setFile("style", style);
+  } catch (err) {
+    $("error").textContent = err.message;
+  } finally {
+    buttons.forEach((b) => { b.disabled = false; });
+  }
+}
+$("example").addEventListener("click", loadExample);
+$("example-inline").addEventListener("click", loadExample);
+
+$("alpha").addEventListener("input", (e) => {
+  $("alpha-value").textContent = Math.round(Number(e.target.value) * 100) + "%";
+  schedule(250);
+});
+$("preserve").addEventListener("change", () => schedule(0));
+document.querySelectorAll('input[name="size"]').forEach((el) => el.addEventListener("change", () => schedule(0)));
+$("compare").addEventListener("input", (e) => $("frame").style.setProperty("--pos", e.target.value + "%"));
+
+function schedule(delay) {
+  clearTimeout(timer);
+  timer = setTimeout(run, delay);
+}
+
+async function run() {
+  if (!stylizer || !bitmaps.content || !bitmaps.style) return;
+  if (running) { pending = true; return; }
+  running = true;
+  pending = false;
+  $("canvas").classList.add("busy");
+  $("error").textContent = "";
+  try {
+    const { imageData, ms } = await stylizer.stylize(bitmaps.content, bitmaps.style, {
+      alpha: Number($("alpha").value),
+      preserveColor: $("preserve").checked,
+      maxSide: Number(document.querySelector('input[name="size"]:checked').value),
+    });
+    const canvas = new OffscreenCanvas(imageData.width, imageData.height);
+    canvas.getContext("2d").putImageData(imageData, 0, 0);
+    const blob = await canvas.convertToBlob({ type: "image/png" });
+    if (urls.result) URL.revokeObjectURL(urls.result);
+    urls.result = URL.createObjectURL(blob);
+    $("result").src = urls.result;
+    $("placeholder").hidden = true;
+    $("frame").hidden = false;
+    $("frame").classList.add("has-before");
+    $("latency").textContent = `⚡ ${(ms / 1000).toFixed(1)} s on your device`;
+    $("dims").textContent = `${imageData.width}×${imageData.height}`;
+    $("download").href = urls.result;
+    $("download").setAttribute("aria-disabled", "false");
+  } catch (err) {
+    $("error").textContent = err.message || String(err);
+  } finally {
+    running = false;
+    $("canvas").classList.remove("busy");
+    if (pending) schedule(0);
+  }
+}
+</script>
+</body>
+</html>

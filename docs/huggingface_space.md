@@ -1,5 +1,34 @@
 # Deploy to Hugging Face Spaces
 
+Live demo: https://huggingface.co/spaces/reuben1997/brushstroke
+
+Two deployment targets share the same exported model:
+
+- **Static Space (deployed, free):** `web/` runs the model in the visitor's browser with
+  ONNX Runtime Web (WebAssembly). No server; pictures never leave the device.
+- **Docker (FastAPI service):** the torch-free image below, for any container host. Hugging
+  Face now requires a paid plan for Docker and Gradio Spaces.
+
+## Static Space (in-browser)
+
+1. Export the model (step 1 below), then assemble the Space:
+
+   ```powershell
+   uv run python scripts/build_space.py --output dist/space
+   ```
+
+   This writes `index.html`, `brushstroke.js`, `adain.onnx`, `examples/` and a `README.md`
+   with `sdk: static` front matter.
+2. huggingface.co → New Space → SDK **Static**, template **Blank**.
+3. *Files → Add file → Upload files*: upload everything in `dist/space` (keep `examples/` as
+   a folder). The 28 MB `adain.onnx` is stored with Xet/LFS automatically.
+4. Open `https://<user>-<space>.static.hf.space`: the status pill turns to *Model ready*.
+
+Measured on the deployed Space: 4.3 s for a 288×384 image on a laptop, single-threaded WASM
+(Hugging Face static hosting does not send the COOP/COEP headers that WASM threads need).
+
+# Docker service
+
 The service is a FastAPI app (`adain.app:create_app`) that serves the browser UI at `/`,
 `POST /api/stylize` and `GET /health`. The Docker image contains ONNX Runtime but no PyTorch.
 
@@ -29,29 +58,14 @@ docker build -t adain .
 docker run --rm -p 7860:7860 adain
 ```
 
-## 3. Create the Space
+## 3. Docker Space (paid plan)
 
-1. huggingface.co → New Space → SDK **Docker**, hardware **CPU basic**, visibility of your choice.
-2. The Space is a git repository. Its `README.md` must start with this front matter:
-
-   ```yaml
-   ---
-   title: AdaIN Style Transfer
-   emoji: 🎨
-   colorFrom: green
-   colorTo: gray
-   sdk: docker
-   app_port: 7860
-   pinned: false
-   ---
-   ```
-
-3. Push these paths from this repository to the Space: `Dockerfile`, `.dockerignore`,
-   `pyproject.toml`, `README.md` (with the front matter above), `requirements/serve.txt`,
-   `src/`, and `artifacts/adain.onnx`. The model file is larger than 10 MB, so track it with
-   Git LFS in the Space repository (`git lfs track "*.onnx"`).
+1. huggingface.co → New Space → SDK **Docker** (blank template), hardware **CPU basic**.
+2. The Space `README.md` needs `sdk: docker` and `app_port: 7860` front matter.
+3. Push `Dockerfile`, `.dockerignore`, `pyproject.toml`, `README.md`,
+   `requirements/serve.txt`, `src/` and `artifacts/adain.onnx` (tracked with Git LFS).
 4. The Space builds the image and starts it; the *Logs* tab shows the build and the
-   `loaded /app/artifacts/adain.onnx` line.
+   `loaded /app/artifacts/adain.onnx` line. `GET /health` reports `"model_loaded": true`.
 
 ## Configuration
 

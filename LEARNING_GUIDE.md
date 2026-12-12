@@ -594,3 +594,94 @@ extra style pressure fits the training styles rather than style in general. Each
 2,000 iterations on 8 pairs, so the optimum could move with longer training, but the decision
 rule is right: choose on held-out data and look at the trade-off curve, not one number.
 
+## Step 6 — Shipping It: FastAPI Service, Brushstroke UI and In-Browser Deployment
+
+### a) What we built and why it matters in production
+
+The trained model now reaches users two ways. The FastAPI service (`adain.app`) serves the
+Brushstroke UI, `POST /api/stylize` and `GET /health` from a torch-free Docker image. The
+deployed demo goes one step further: `web/` runs the same ONNX model inside the visitor's
+browser with ONNX Runtime Web, hosted as a free static Hugging Face Space at
+https://huggingface.co/spaces/reuben1997/brushstroke. When Hugging Face moved Docker Spaces
+behind a paid plan, moving inference to the client turned a blocked deployment into a free one
+with zero server cost, no cold starts and complete privacy: photos never leave the device.
+Choosing where inference runs (server GPU, server CPU, edge, browser) is a core AI engineering
+decision, and this project now demonstrates two of them on the same artifact.
+
+### b) End-to-end data flow
+
+1. `adain-export` traces `StyleTransferNet` (VGG-19 encoder to `relu4_1`, AdaIN, decoder) into
+   one ONNX graph (opset 17) with inputs `content (1,3,H,W)`, `style (1,3,H',W')`,
+   `alpha (1)` and output `stylized`, and checks it against PyTorch.
+2. `scripts/build_space.py` copies `web/index.html`, `web/brushstroke.js`, the model, the
+   example images and `deploy/space/README.md` (`sdk: static`) into the Space folder.
+3. In the browser, `index.html` loads `ort.wasm.min.js` from jsDelivr (version-pinned, with a
+   subresource-integrity hash), points `ort.env.wasm.wasmPaths` at the same CDN version and
+   turns on `proxy`, so inference runs in a Web Worker and the page stays responsive.
+4. `Stylizer.load` streams `adain.onnx` with `fetchWithProgress` (the status pill shows the
+   percentage), creates a WASM `InferenceSession` and checks the input/output names.
+5. A picked file becomes an `ImageBitmap` (`imageOrientation: "from-image"` applies EXIF
+   rotation). `fitSize` applies the server's `fit_within` rule (longest side at most
+   `maxSide`, both sides multiples of 8, because the decoder upsamples by 8), `rasterize`
+   resamples on an `OffscreenCanvas`, and `toPlanar` converts RGBA bytes to a CHW float32
+   tensor in `[0, 1]`.
+6. `session.run` returns `stylized`; `fromPlanar` clamps and rounds to RGBA;
+   `preserveColor` optionally keeps the stylised luma (BT.601) and the content's Cb/Cr, as
+   Pillow's `YCbCr` mode does on the server. The result is encoded to PNG for the compare
+   view and the download link.
+7. Calls go through a promise queue in `Stylizer` (a session runs one call at a time), and the
+   page coalesces slider changes so only the latest settings run after a busy call.
+
+### c) Why these choices
+
+- **Client-side WASM over a paid GPU or CPU server:** the decoder plus VGG to `relu4_1` is
+  28 MB and about 4 seconds per 384 px image on a laptop CPU: acceptable for a demo, free to
+  host, private by construction, and it never sleeps. A server stays the right answer for
+  large models, batch throughput, or devices too weak to run the model.
+- **ONNX Runtime Web over TensorFlow.js or a hand-written WebGPU shader:** it runs the exact
+  graph we already validated, so parity is checkable: on identical inputs the browser output
+  matched Python ONNX Runtime to within 1/255 (colour preservation within 4/255, from
+  Pillow's integer YCbCr rounding).
+- **Single-threaded WASM over WebGPU (for now):** WASM works in every browser; WASM threads
+  need cross-origin isolation headers that static hosting does not send, and WebGPU is not
+  available everywhere yet. Both are the next speed-ups, with WASM as the fallback.
+- **One shared sizing rule, tested across languages:** `tests/test_web.py` runs `fitSize`
+  in Node and compares it with `fit_within`, so the browser and server feed the model the
+  same shapes.
+- **Torch-free serving image:** `requirements/serve.txt` is generated from `uv.lock` without
+  PyTorch, keeping the container small; its environment was reproduced and exercised end to
+  end (health, UI, examples, stylise) because Docker Hub was unreachable from the build
+  sandbox.
+
+### d) Interview questions
+
+**Q1. "Hugging Face made your Docker deployment paid. How did you still ship, and what did you
+trade off?"**
+*Model answer:* I moved inference to the client. The model was already an ONNX graph for the
+server, so I ran the same file with ONNX Runtime Web in a Web Worker and hosted the page as a
+free static Space. The trade-offs: every visitor downloads 28 MB once (cached afterwards),
+latency depends on their device (about 4 s at 384 px on a laptop, single-threaded), and I
+lose central control such as rate limiting and monitoring. What I gain: zero hosting cost, no
+cold starts, unlimited scale and privacy, because images never leave the device. I verified
+parity against the Python runtime so the demo shows the model I evaluated.
+
+**Q2. "How do you make sure the browser version produces the same result as the server?"**
+*Model answer:* Separate the model from the preprocessing. The model is the identical ONNX
+file, so I fed both runtimes the same pre-resized pixels and compared outputs: maximum
+difference 1/255, which is rounding. The remaining risk is preprocessing, so the sizing rule
+is a shared contract tested in both languages (Node runs `fitSize`, pytest compares it with
+`fit_within`), and colour conversion uses the same BT.601 coefficients as Pillow. Resampling
+differs (canvas versus Lanczos), which changes pixels slightly but not behaviour, and I would
+document that rather than claim bit-exactness.
+
+**Q3. "Your browser inference takes 4 seconds. How would you make it faster?"**
+*Model answer:* In order of impact: run on the GPU with the WebGPU execution provider and fall
+back to WASM; enable WASM multithreading by serving COOP/COEP headers (or a service worker
+that adds them) so the convolutions use several cores; split the graph so the VGG encoder
+features of the photo and painting are cached and moving the strength slider only reruns
+AdaIN and the decoder; quantise the weights (fp16 or int8 with a quality check on the
+held-out set) to cut both download size and compute; and default to a smaller output size
+with an option to render the final image larger.
+
+---
+

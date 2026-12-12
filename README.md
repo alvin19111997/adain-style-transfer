@@ -4,6 +4,9 @@ Arbitrary, real-time neural style transfer with Adaptive Instance Normalization
 ([Huang & Belongie, ICCV 2017](https://arxiv.org/abs/1703.06868)), implemented in PyTorch
 with ONNX Runtime export, a FastAPI service and a web UI.
 
+**Live demo: [Brushstroke](https://huggingface.co/spaces/reuben1997/brushstroke)**, the trained
+model running entirely in your browser with ONNX Runtime Web.
+
 ## Quickstart
 
 ```bash
@@ -77,4 +80,4 @@ the main run. These are short runs on 8 pairs: a comparison between settings, no
 - [x] Losses and data pipeline
 - [x] Training and ablations
 - [x] ONNX export and latency benchmark
-- [ ] FastAPI service, web UI, Docker deployment (code done; deployment pending)
+- [x] FastAPI service, web UI, Docker image, in-browser deployment on Hugging Face Spaces
